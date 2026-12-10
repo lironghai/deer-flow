@@ -14,6 +14,7 @@ from deerflow_extension_api import (
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.gateway.auth.bdc_gateway import BdcGatewayAuthMiddleware, register_bdc_gateway_auth
 from app.gateway.auth_disabled import AUTH_SOURCE_INTERNAL, AUTH_SOURCE_PAT, warn_if_auth_disabled_enabled
 from app.gateway.auth_middleware import AuthMiddleware
 from app.gateway.browser_capability import ensure_browser_runtime_available
@@ -1336,6 +1337,7 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
 
     # CSRF: Double Submit Cookie pattern for state-changing requests
     app.add_middleware(CSRFMiddleware)
+    app.add_middleware(BdcGatewayAuthMiddleware)
 
     # CORS: the unified nginx endpoint is same-origin by default. Split-origin
     # browser clients must opt in with this explicit Gateway allowlist so CORS
@@ -1501,6 +1503,7 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     app.include_router(plugins.router)
 
     # Auth API is mounted at /api/v1/auth
+    register_bdc_gateway_auth(app)
     app.include_router(auth.router)
     app.include_router(user_preferences.router)
     app.include_router(im_notification_preferences.router)

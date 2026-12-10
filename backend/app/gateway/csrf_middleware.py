@@ -47,7 +47,7 @@ def should_check_csrf(request: Request) -> bool:
     if request.method not in _CSRF_STATE_CHANGING_METHODS:
         return False
 
-    if is_auth_disabled():
+    if is_auth_disabled() or getattr(request.state, "bdc_gateway_user", None) is not None:
         return False
 
     route_path = get_request_route_path(request)

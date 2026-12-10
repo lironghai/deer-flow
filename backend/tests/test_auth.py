@@ -2323,3 +2323,279 @@ def test_validate_next_param_rejects_unsafe_paths():
     assert validate_next_param("/workspace\x7f") is None
     # Percent-encoded forms are not decoded by URL parsers and stay local.
     assert validate_next_param("/%0A//evil.example") == "/%0A//evil.example"
+
+
+# ── BDC trusted-gateway login ──────────────────────────────────────────────
+
+
+def _bdc_headers(nonce, *, email="employee@example.com", timestamp="1900000000", user_id="123456", method="GET", target="/api/v1/auth/callback/bdc-gateway/login"):
+    import hashlib
+    import hmac
+
+    message = "\n".join(("DEERFLOW-BDC-HMAC-SHA256-V1", "deerflow", "test-key", timestamp, nonce, method, target, user_id, email))
+    return {
+        "X-User-Id": user_id,
+        "X-User-Email": email,
+        "X-Proxy-Signature-Version": "1",
+        "X-Proxy-Key-Id": "test-key",
+        "X-Proxy-Timestamp": timestamp,
+        "X-Proxy-Nonce": nonce,
+        "X-Proxy-Signature": hmac.new(bytes(range(32)), message.encode(), hashlib.sha256).hexdigest(),
+    }
+
+
+@pytest.mark.asyncio
+async def test_bdc_gateway_login_creates_native_session_and_reuses_user(monkeypatch, tmp_path):
+    import base64
+
+    from httpx import ASGITransport, AsyncClient
+
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(tmp_path / "missing-config.yaml"))
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "")
+
+    from app.gateway import deps
+    from app.gateway.app import create_app
+    from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
+
+    monkeypatch.setenv("DEER_FLOW_BDC_GATEWAY_AUTH_ENABLED", "1")
+    monkeypatch.setenv("DEER_FLOW_BDC_GATEWAY_AUTO_CREATE", "1")
+    monkeypatch.setenv("DEER_FLOW_BDC_GATEWAY_KEY_ID", "test-key")
+    monkeypatch.setenv("DEER_FLOW_BDC_GATEWAY_HMAC_SECRET", base64.b64encode(bytes(range(32))).decode())
+    monkeypatch.setenv("DEER_FLOW_BDC_GATEWAY_REDIS_URL", "redis://localhost:6379/0")
+    monkeypatch.setenv("AUTH_JWT_SECRET", "test-secret-for-bdc-native-cookie-minimum-32")
+    endpoint = "/api/v1/auth/callback/bdc-gateway/login"
+    app = create_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="https://deerflow.test") as client:
+        unsigned = await client.get(endpoint)
+        assert unsigned.status_code == 401, unsigned.text
+
+    from app.gateway.auth import bdc_gateway
+
+    monkeypatch.setattr(bdc_gateway, "time", lambda: 1900000000)
+    claimed = set()
+
+    async def claim_nonce(redis_url, key_id, nonce):
+        claim = (redis_url, key_id, nonce)
+        if claim in claimed:
+            return False
+        claimed.add(claim)
+        return True
+
+    monkeypatch.setattr(bdc_gateway, "_claim_nonce", claim_nonce)
+    monkeypatch.setattr(deps, "_cached_local_provider", None)
+    monkeypatch.setattr(deps, "_cached_repo", None)
+    database_url = f"sqlite+aiosqlite:///{(tmp_path / 'bdc.db').as_posix()}"
+    await init_engine("sqlite", url=database_url, sqlite_dir=str(tmp_path))
+    try:
+        repo = SQLiteUserRepository(get_session_factory())
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="https://deerflow.test") as client:
+            test_headers = {"X-User-Id": "123456", "X-User-Email": "employee@example.com"}
+            assert (await client.get(endpoint, headers=test_headers)).status_code == 401
+            invalid = _bdc_headers("0" * 32)
+            invalid["X-User-Id"] = "234567"
+            assert (await client.get(endpoint, headers=invalid)).status_code == 401
+            expired = _bdc_headers("0" * 32, timestamp="1899999939")
+            assert (await client.get(endpoint, headers=expired)).status_code == 401
+            assert await repo.count_users() == 0
+            headers = _bdc_headers("1" * 32)
+            response = await client.get(endpoint, headers=headers)
+            assert response.status_code == 302, response.text
+            assert response.headers["location"] == "/workspace"
+            assert "csrf_token" in response.cookies
+            user = await repo.get_user_by_oauth("bdc-gateway", "123456")
+            assert user is not None
+            assert user.email == "employee@example.com"
+            assert user.password_hash is None
+            assert decode_token(response.cookies["access_token"]).sub == str(user.id)
+
+            again = await client.get(endpoint, headers=_bdc_headers("2" * 32, email="renamed@example.com"))
+            assert decode_token(again.cookies["access_token"]).sub == str(user.id)
+            assert await repo.count_users() == 1
+            replay = await client.get(endpoint, headers=headers)
+            assert replay.status_code == 401
+            assert "access_token" not in replay.cookies
+
+            local_provider = deps.get_local_provider()
+            local = await local_provider.create_user("existing@example.com", "password-for-local-account")
+            conflict_headers = _bdc_headers("3" * 32, email=local.email)
+            conflict = await client.get(endpoint, headers=conflict_headers)
+            assert conflict.status_code == 302
+            assert decode_token(conflict.cookies["access_token"]).sub == str(user.id)
+
+            # An unbound BDC identity may never claim an existing local email.
+            unbound = _bdc_headers("4" * 32, email=local.email, user_id="234567")
+            conflict = await client.get(endpoint, headers=unbound)
+            assert conflict.status_code == 409
+            assert "access_token" not in conflict.cookies
+
+            session_factory = get_session_factory()
+            await bdc_gateway.bind_bdc_account(session_factory, local.id, "234567")
+            await bdc_gateway.bind_bdc_account(session_factory, local.id, "234567")
+            with pytest.raises(ValueError, match="already bound"):
+                other = await local_provider.create_user("other@example.com", "password-for-another-account")
+                await bdc_gateway.bind_bdc_account(session_factory, other.id, "234567")
+            with pytest.raises(ValueError, match="another external identity"):
+                await bdc_gateway.bind_bdc_account(session_factory, local.id, "345678")
+
+            bound = await client.get(endpoint, headers=_bdc_headers("5" * 32, email=local.email, user_id="234567"))
+            assert decode_token(bound.cookies["access_token"]).sub == str(local.id)
+            password_user = await local_provider.authenticate({"email": local.email, "password": "password-for-local-account"})
+            assert password_user.id == local.id
+
+            await repo.set_disabled(str(local.id), True)
+            disabled = await client.get(endpoint, headers=_bdc_headers("6" * 32, email=local.email, user_id="234567"))
+            assert disabled.status_code == 403
+            assert "access_token" not in disabled.cookies
+    finally:
+        await close_engine()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("secret", [None, "", " \t"], ids=["unset", "empty", "blank"])
+async def test_bdc_gateway_unsigned_login_over_http(monkeypatch, tmp_path, secret):
+    from httpx import ASGITransport, AsyncClient
+
+    from app.gateway import deps
+    from app.gateway.app import create_app
+    from app.gateway.auth.bdc_gateway import LOGIN_PATH, bind_bdc_account
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
+
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(tmp_path / "missing-config.yaml"))
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "0")
+    monkeypatch.setenv("DEER_FLOW_BDC_GATEWAY_AUTH_ENABLED", "1")
+    monkeypatch.setenv("DEER_FLOW_BDC_GATEWAY_AUTO_CREATE", "1")
+    monkeypatch.setenv("AUTH_JWT_SECRET", "test-secret-for-unsigned-bdc-native-session")
+    monkeypatch.delenv("DEER_FLOW_BDC_GATEWAY_KEY_ID", raising=False)
+    monkeypatch.delenv("DEER_FLOW_BDC_GATEWAY_REDIS_URL", raising=False)
+    if secret is None:
+        monkeypatch.delenv("DEER_FLOW_BDC_GATEWAY_HMAC_SECRET", raising=False)
+    else:
+        monkeypatch.setenv("DEER_FLOW_BDC_GATEWAY_HMAC_SECRET", secret)
+    monkeypatch.setattr(deps, "_cached_local_provider", None)
+    monkeypatch.setattr(deps, "_cached_repo", None)
+
+    database_url = f"sqlite+aiosqlite:///{(tmp_path / 'bdc-unsigned.db').as_posix()}"
+    await init_engine("sqlite", url=database_url, sqlite_dir=str(tmp_path))
+    try:
+        provider = deps.get_local_provider()
+        user = await provider.create_user("existing@example.com", "password-for-local-account")
+        other = await provider.create_user("other@example.com", "password-for-other-account")
+        await bind_bdc_account(get_session_factory(), user.id, "123456")
+        await bind_bdc_account(get_session_factory(), other.id, "234567")
+        app = create_app()
+        headers = {"X-User-Id": "123456", "X-User-Email": "existing@example.com"}
+        async with AsyncClient(transport=ASGITransport(app=app, client=("192.0.2.10", 20000)), base_url="https://deerflow.test") as client:
+            no_session = await client.get(LOGIN_PATH, headers=headers)
+            assert no_session.status_code == 401
+            assert "access_token" not in no_session.cookies
+            assert (await client.get("/api/v1/auth/me", headers=headers)).status_code == 401
+
+            login = await client.post("/api/v1/auth/login/local", data={"username": user.email, "password": "password-for-local-account"})
+            assert login.status_code == 200, login.text
+            me = await client.get("/api/v1/auth/me")
+            assert me.status_code == 200, me.text
+            assert me.json()["id"] == str(user.id)
+
+            response = await client.get(LOGIN_PATH, headers=headers)
+            assert response.status_code == 302, response.text
+            assert response.headers["location"] == "/workspace"
+            assert "csrf_token" in response.cookies
+            assert decode_token(response.cookies["access_token"]).sub == str(user.id)
+
+            for mismatched in (
+                {"X-User-Id": "234567", "X-User-Email": "other@example.com"},
+                {**headers, "X-User-Email": "other@example.com"},
+                {"X-User-Id": "345678", "X-User-Email": "new@example.com"},
+            ):
+                rejected = await client.get(LOGIN_PATH, headers=mismatched)
+                assert rejected.status_code == 403
+                assert "access_token" not in rejected.cookies
+            assert await provider.get_user_by_oauth("bdc-gateway", "345678") is None
+
+            invalid = await client.get(LOGIN_PATH, headers={**headers, "X-User-Email": "invalid"})
+            assert invalid.status_code == 401
+            assert "access_token" not in invalid.cookies
+
+            monkeypatch.setenv("DEER_FLOW_BDC_GATEWAY_HMAC_SECRET", "invalid-nonempty!")
+            misconfigured = await client.get(LOGIN_PATH, headers=headers)
+            assert misconfigured.status_code == 503
+            assert "access_token" not in misconfigured.cookies
+    finally:
+        await close_engine()
+
+
+@pytest.mark.asyncio
+async def test_bdc_gateway_direct_api_requests_use_signed_account(monkeypatch, tmp_path):
+    import base64
+
+    from fastapi import Request
+    from httpx import ASGITransport, AsyncClient
+
+    from app.gateway import deps
+    from app.gateway.app import create_app
+    from app.gateway.auth import bdc_gateway
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
+
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(tmp_path / "missing-config.yaml"))
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "0")
+    monkeypatch.setenv("DEER_FLOW_BDC_GATEWAY_AUTH_ENABLED", "1")
+    monkeypatch.setenv("DEER_FLOW_BDC_GATEWAY_KEY_ID", "test-key")
+    monkeypatch.setenv("DEER_FLOW_BDC_GATEWAY_HMAC_SECRET", base64.b64encode(bytes(range(32))).decode())
+    monkeypatch.setenv("DEER_FLOW_BDC_GATEWAY_REDIS_URL", "redis://localhost:6379/0")
+    monkeypatch.setattr(bdc_gateway, "time", lambda: 1900000000)
+    monkeypatch.setattr(deps, "_cached_local_provider", None)
+    monkeypatch.setattr(deps, "_cached_repo", None)
+    claimed = set()
+
+    async def claim_nonce(redis_url, key_id, nonce):
+        if nonce in claimed:
+            return False
+        claimed.add(nonce)
+        return True
+
+    monkeypatch.setattr(bdc_gateway, "_claim_nonce", claim_nonce)
+
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / 'bdc-direct.db').as_posix()}"
+    await init_engine("sqlite", url=db_url, sqlite_dir=str(tmp_path))
+    try:
+        app = create_app()
+        email = "employee@example.com"
+        provider = deps.get_local_provider()
+        user = await provider.create_user(email, "password-for-local-account")
+        await bdc_gateway.bind_bdc_account(get_session_factory(), user.id, "123456")
+
+        @app.post("/api/bdc-test-write")
+        async def write(request: Request):
+            principal = await deps.get_current_user_from_request(request)
+            return {"owner": str(principal.id)}
+
+        me = "/api/v1/auth/me"
+        write_path = "/api/bdc-test-write?next=%2Fworkspace"
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="https://deerflow.test") as client:
+            signed_me = _bdc_headers("1" * 32, target=me)
+            response = await client.get(me, headers=signed_me)
+            assert response.status_code == 200, response.text
+            assert response.json()["id"] == str(user.id)
+            assert "access_token" not in response.cookies
+            assert (await client.get(me, headers=signed_me)).status_code == 401
+
+            spoofed = {"X-User-Id": "123456", "X-User-Email": email}
+            assert (await client.get(me, headers=spoofed)).status_code == 401
+            assert (await client.post(write_path, headers=spoofed)).status_code == 403
+
+            signed_write = _bdc_headers("2" * 32, target=write_path, method="POST")
+            tampered = await client.post("/api/bdc-test-write?next=%2Fother", headers=signed_write)
+            assert tampered.status_code == 401
+            written = await client.post(write_path, headers=signed_write)
+            assert written.status_code == 200, written.text
+            assert written.json() == {"owner": str(user.id)}
+
+            await deps.get_user_repository().set_disabled(str(user.id), True)
+            disabled = await client.get(me, headers=_bdc_headers("3" * 32, target=me))
+            assert disabled.status_code == 403
+    finally:
+        await close_engine()

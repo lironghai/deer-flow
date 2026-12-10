@@ -21,6 +21,7 @@ from starlette.types import ASGIApp
 from app.gateway.auth.errors import AuthErrorCode, AuthErrorResponse
 from app.gateway.auth_disabled import (
     AUTH_SOURCE_AUTH_DISABLED,
+    AUTH_SOURCE_BDC_GATEWAY,
     AUTH_SOURCE_INTERNAL,
     AUTH_SOURCE_PAT,
     AUTH_SOURCE_SESSION,
@@ -99,8 +100,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if _is_public(get_request_route_path(request), request.method):
             return await call_next(request)
 
+        bdc_user = getattr(request.state, "bdc_gateway_user", None)
         internal_user = None
-        if is_valid_internal_auth_token(request.headers.get(INTERNAL_AUTH_HEADER_NAME)):
+        if bdc_user is None and is_valid_internal_auth_token(request.headers.get(INTERNAL_AUTH_HEADER_NAME)):
             # Extract the channel owner user ID from the trusted header.
             # When present, the synthetic internal user carries the actual
             # owner identity so that get_effective_user_id() and per-user
@@ -147,8 +149,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
         authorization = request.headers.get("authorization")
         pat_scopes: frozenset[str] = frozenset()
 
-        # Non-public path: require session cookie
-        if internal_user is not None:
+        if bdc_user is not None:
+            user = bdc_user
+            auth_source = AUTH_SOURCE_BDC_GATEWAY
+        elif internal_user is not None:
             user = internal_user
             auth_source = AUTH_SOURCE_INTERNAL
         elif authorization is not None and not is_auth_disabled():
@@ -243,7 +247,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         request.state.auth = AuthContext(user=user, permissions=permissions)
         token = set_current_user(user)
         try:
-            verified_user_id = str(user.id) if auth_source in {AUTH_SOURCE_SESSION, AUTH_SOURCE_PAT} else None
+            verified_user_id = str(user.id) if auth_source in {AUTH_SOURCE_SESSION, AUTH_SOURCE_PAT, AUTH_SOURCE_BDC_GATEWAY} else None
             with bind_authenticated_user(verified_user_id):
                 return await call_next(request)
         finally:
