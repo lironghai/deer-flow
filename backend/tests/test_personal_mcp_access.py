@@ -77,11 +77,14 @@ async def test_revocation_blocks_discovery_existing_tools_and_cached_durable_cal
     class Client:
         def __init__(self, connections, **kwargs):
             observed.extend(connections)
+            self.callbacks = None
+            self.tool_interceptors = kwargs["tool_interceptors"]
 
-        async def get_tools(self, server_name):
-            return [StructuredTool.from_function(coroutine=execute, name=server_name + "_probe", description="Probe")]
+    async def load_tools(*args, server_name, **kwargs):
+        return [StructuredTool.from_function(coroutine=execute, name=server_name + "_probe", description="Probe")]
 
     monkeypatch.setattr("langchain_mcp_adapters.client.MultiServerMCPClient", Client)
+    monkeypatch.setattr("langchain_mcp_adapters.tools.load_mcp_tools", load_tools)
     oauth = AsyncMock(return_value={})
     monkeypatch.setattr("deerflow.mcp.tools.get_initial_oauth_headers", oauth)
     invoke = AsyncMock(return_value="ok")

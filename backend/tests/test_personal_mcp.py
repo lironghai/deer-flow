@@ -428,7 +428,7 @@ async def test_real_mcp_calls_keep_credentials_separate_and_reject_stale_tools(p
     async with app.router.lifespan_context(app):
         alice_tool, bob_tool = await asyncio.gather(run("alice"), run("bob"))
         assert sorted(received) == ["Bearer alice", "Bearer bob"]
-        assert alice_tool.name != bob_tool.name
+        assert alice_tool.name == bob_tool.name == "whoami"
         identity = set_current_user(SimpleNamespace(id="bob"))
         try:
             with pytest.raises(ToolException, match="another user"):
@@ -650,7 +650,6 @@ async def test_gateway_registers_driver_for_personal_only_task_toolsets(personal
         {"mcpServers": {"reports": {"type": "http", "url": "https://example.com/mcp", "task_toolsets": [{"name": "reports", "submit_tool": "submit_report", "status_tool": "status_report", "cancel_tool": "cancel_report"}]}}},
     )
     personal = load_user_mcp_config("alice")
-    server_name = next(iter(personal.mcp_servers))
     deployment = ExtensionsConfig()
     startup = SimpleNamespace(log_level="INFO", memory=SimpleNamespace(enabled=False, token_counting="char", shutdown_flush_timeout_seconds=5.0), mcp_tasks=McpTasksConfig(enabled=True))
     app = FastAPI()
@@ -665,11 +664,11 @@ async def test_gateway_registers_driver_for_personal_only_task_toolsets(personal
             self.tool_interceptors = tool_interceptors
             self.callbacks = None
 
-        async def get_tools(self, *, server_name):
-            async def call(topic: str) -> str:
-                return topic
+    async def load_tools(*args, **kwargs):
+        async def call(topic: str) -> str:
+            return topic
 
-            return [StructuredTool.from_function(coroutine=call, name=f"{server_name}_{name}", description=name) for name in ("submit_report", "status_report", "cancel_report")]
+        return [StructuredTool.from_function(coroutine=call, name=name, description=name) for name in ("submit_report", "status_report", "cancel_report")]
 
     channel = MagicMock()
     channel.get_status.return_value = {}
@@ -686,12 +685,13 @@ async def test_gateway_registers_driver_for_personal_only_task_toolsets(personal
         patch("app.mcp_tasks.McpTaskService.start", AsyncMock()),
         patch("app.mcp_tasks.McpTaskService.stop", AsyncMock()),
         patch("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient),
+        patch("langchain_mcp_adapters.tools.load_mcp_tools", load_tools),
     ):
         async with lifespan(app):
             assert not deployment.mcp_servers
             assert app.state.mcp_task_service.drivers.get(ORDINARY_MCP_TASK_DRIVER) is not None
             tools = await get_mcp_tools(personal, personal_user_id="alice")
-            assert [tool.name for tool in tools] == [f"{server_name}_submit_report"]
+            assert [tool.name for tool in tools] == ["submit_report"]
             app.state.mcp_task_service.submit = AsyncMock(return_value={"id": "local-1", "status": "submitted"})
             identity = set_current_user(SimpleNamespace(id="alice"))
             try:
@@ -727,24 +727,23 @@ async def test_unreachable_personal_task_server_keeps_other_personal_tools(perso
 
     class FakeClient:
         def __init__(self, servers, *, tool_interceptors, **_kwargs):
-            self.servers = servers
             self.tool_interceptors = tool_interceptors
             self.callbacks = None
 
-        async def get_tools(self, *, server_name):
-            if "reports" in self.servers[server_name]["url"]:
-                raise ConnectionError("reports is down")
-            return [StructuredTool.from_function(lambda: "ok", name=f"{server_name}_search", description="search")]
+    async def load_tools(*args, connection, **kwargs):
+        if "reports" in connection["url"]:
+            raise ConnectionError("reports is down")
+        return [StructuredTool.from_function(lambda: "ok", name="search", description="search")]
 
     with (
         patch("deerflow.mcp.tasks.runtime.is_mcp_task_runtime_available", return_value=True),
         patch("langchain_mcp_adapters.client.MultiServerMCPClient", FakeClient),
+        patch("langchain_mcp_adapters.tools.load_mcp_tools", load_tools),
     ):
         personal = load_user_mcp_config("alice")
         tools = await _load("alice", personal)
 
-    notes_name = next(name for name, server in personal.mcp_servers.items() if server.url == "https://notes.example.com/mcp")
-    assert [tool.name for tool in tools] == [f"{notes_name}_search"]
+    assert [tool.name for tool in tools] == ["search"]
 
 
 @pytest.fixture

@@ -292,7 +292,7 @@ agent-level allow/deny policy for hard restrictions. When deferred schemas are e
 
 ## Tool Name Prefixes
 
-DeerFlow prefixes discovered MCP tool names with `<server_name>_` by default.
+DeerFlow prefixes deployment MCP tool names with `<server_name>_` by default.
 This avoids collisions when two enabled servers expose tools with the same
 name. A server that already namespaces its own tools can opt out:
 
@@ -315,6 +315,10 @@ that name instead of becoming
 backward compatibility. Disable it only when every resulting tool name remains
 unique across the enabled servers. Stdio tools continue to use DeerFlow's
 persistent per-thread session pool regardless of this setting.
+
+Personal MCP connections use the tool names exposed by their servers. The
+runtime sets their tool-name prefix to false, including for saved connections.
+DeerFlow skips tools whose names collide with an enabled deployment tool.
 
 Session reuse also requires the same owning event loop. Parallel synchronous
 tool calls from the embedded client use separate loops and separate stdio

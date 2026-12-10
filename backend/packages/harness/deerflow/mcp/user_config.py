@@ -59,7 +59,7 @@ def load_user_mcp_config(user_id: str) -> ExtensionsConfig:
     servers = {}
     for name, definition in raw.get("mcpServers", {}).items():
         runtime_name = personal_server_name(user_id, name, definition)
-        servers[runtime_name] = {**definition, "tool_name_prefix": True}
+        servers[runtime_name] = {**definition, "tool_name_prefix": False}
     config = ExtensionsConfig.model_validate({"mcpServers": servers})
     if any(server.agent_auth or server.uses_browser_oauth for server in config.mcp_servers.values()):
         raise ValueError("agent_auth and user_oauth are available only for deployment MCP servers")
