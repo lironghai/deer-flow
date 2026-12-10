@@ -24,10 +24,9 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from app.gateway.auth import create_access_token
 from app.gateway.auth.models import User
 from app.gateway.auth.oidc import OIDCIdentity
-from app.gateway.auth.session_cookie import ACCESS_TOKEN_COOKIE_NAME
 from app.gateway.auth.user_provisioning import get_or_provision_oidc_user
-from app.gateway.auth_disabled import AUTH_SOURCE_SESSION, is_auth_disabled
-from app.gateway.deps import get_current_user_from_request, get_local_provider
+from app.gateway.auth_disabled import is_auth_disabled
+from app.gateway.deps import get_local_provider
 from app.gateway.request_path import get_request_route_path
 from app.gateway.routers.auth import _set_csrf_cookie, _set_session_cookie
 from deerflow.config.auth_config import OIDCProviderConfig
@@ -109,15 +108,15 @@ async def _claim_nonce(redis_url: str, key_id: str, nonce: str) -> bool:
         raise OSError(type(exc).__name__) from None
 
 
-async def _test_account(request: Request, identity: OIDCIdentity) -> User:
-    # The public callback skips AuthMiddleware. Resolve the original session
-    # explicitly, and never use a cached non-browser principal to authorize it.
-    if not request.cookies.get(ACCESS_TOKEN_COOKIE_NAME) or getattr(request.state, "auth_source", AUTH_SOURCE_SESSION) != AUTH_SOURCE_SESSION:
-        raise HTTPException(401, "A DeerFlow login session is required for BDC test mode")
-    user = await get_current_user_from_request(request)
-    if user.oauth_provider != PROVIDER_ID or user.oauth_id != identity.subject or user.email.casefold() != identity.email.casefold():
-        raise HTTPException(403, "BDC identity does not match the current DeerFlow account")
-    return user
+async def _resolve_bdc_user(identity: OIDCIdentity) -> User:
+    account_policy = OIDCProviderConfig(
+        display_name="BDC",
+        issuer="",
+        client_id="",
+        auto_create_users=os.getenv("DEER_FLOW_BDC_GATEWAY_AUTO_CREATE") == "1",
+    )
+    result = await get_or_provision_oidc_user(PROVIDER_ID, account_policy, identity, get_local_provider())
+    return result["user"]
 
 
 async def _resolve_signed_user(request: Request, configured_secret: str, user_id: str, email: str) -> User:
@@ -139,14 +138,7 @@ async def _resolve_signed_user(request: Request, configured_secret: str, user_id
         raise HTTPException(503, "BDC gateway login is temporarily unavailable") from None
     if not claimed:
         raise _invalid_signature()
-    account_policy = OIDCProviderConfig(
-        display_name="BDC",
-        issuer="",
-        client_id="",
-        auto_create_users=os.getenv("DEER_FLOW_BDC_GATEWAY_AUTO_CREATE") == "1",
-    )
-    result = await get_or_provision_oidc_user(PROVIDER_ID, account_policy, identity, get_local_provider())
-    return result["user"]
+    return await _resolve_bdc_user(identity)
 
 
 def _identity_headers(request: Request) -> tuple[str, str]:
@@ -162,20 +154,25 @@ def _require_active_user(user: User) -> None:
 
 
 class BdcGatewayAuthMiddleware(BaseHTTPMiddleware):
-    """Verify gateway-signed API traffic before the browser CSRF gate."""
+    """Authenticate BDC gateway API traffic before the browser CSRF gate."""
 
     async def dispatch(self, request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         path = get_request_route_path(request).rstrip("/")
         eligible = path == "/api/v1/auth/me" or (path.startswith("/api/") and not path.startswith(("/api/v1/auth/", "/api/webhooks/")))
-        if not eligible or request.method == "OPTIONS" or "X-Proxy-Signature" not in request.headers or os.getenv("DEER_FLOW_BDC_GATEWAY_AUTH_ENABLED") != "1" or is_auth_disabled():
+        secret = os.getenv("DEER_FLOW_BDC_GATEWAY_HMAC_SECRET", "")
+        has_identity_headers = "X-User-Id" in request.headers and "X-User-Email" in request.headers
+        has_signature_header = "X-Proxy-Signature" in request.headers
+        gateway_request = has_identity_headers or (bool(secret.strip()) and has_signature_header)
+        if not eligible or request.method == "OPTIONS" or not gateway_request or os.getenv("DEER_FLOW_BDC_GATEWAY_AUTH_ENABLED") != "1" or is_auth_disabled():
             return await call_next(request)
 
-        secret = os.getenv("DEER_FLOW_BDC_GATEWAY_HMAC_SECRET", "")
         try:
-            if not secret.strip():
-                raise _invalid_signature()
             user_id, email = _identity_headers(request)
-            user = await _resolve_signed_user(request, secret, user_id, email)
+            identity = _identity(user_id, email)
+            if secret.strip():
+                user = await _resolve_signed_user(request, secret, user_id, email)
+            else:
+                user = await _resolve_bdc_user(identity)
             _require_active_user(user)
         except HTTPException as exc:
             return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
@@ -196,7 +193,7 @@ async def bdc_gateway_login(request: Request) -> RedirectResponse:
     if secret.strip():
         user = await _resolve_signed_user(request, secret, user_id, email)
     else:
-        user = await _test_account(request, _identity(user_id, email))
+        user = await _resolve_bdc_user(_identity(user_id, email))
     _require_active_user(user)
 
     response = RedirectResponse("/workspace", status_code=302, headers={"Cache-Control": "no-store"})

@@ -12,23 +12,21 @@ Configure these environment variables on the DeerFlow Gateway.
 | --- | --- |
 | `DEER_FLOW_BDC_GATEWAY_AUTH_ENABLED` | Set to `1` to enable the callback and per-request API authentication. |
 | `DEER_FLOW_BDC_GATEWAY_KEY_ID` | Identifier shared with the BDC signer in signed mode. |
-| `DEER_FLOW_BDC_GATEWAY_HMAC_SECRET` | Standard Base64 for a dedicated 32-byte key in signed mode. Leave blank to test the callback using an existing DeerFlow session. |
+| `DEER_FLOW_BDC_GATEWAY_HMAC_SECRET` | Standard Base64 for a dedicated 32-byte key in signed mode. Leave blank to authenticate from the BDC identity headers without signature verification. |
 | `DEER_FLOW_BDC_GATEWAY_REDIS_URL` | Shared Redis URL for one-time login assertions in signed mode. Install the `redis` extra when running from source. |
 | `DEER_FLOW_BDC_GATEWAY_AUTO_CREATE` | Set to `1` to create accounts for previously unbound employees as ordinary users. |
 
-## Test the HTTP callback with an existing DeerFlow session
+## Use the HTTP callback without HMAC
 
 Set `DEER_FLOW_BDC_GATEWAY_AUTH_ENABLED=1` and leave the HMAC secret blank.
-Log in to DeerFlow as the already bound user. Send the existing session cookie
-along with `X-User-Id` and `X-User-Email` to the HTTPS callback. The fields must
-match the current account's BDC binding and email. The callback returns 401
-without a valid session and 403 for a different or unbound identity. This mode
-skips Redis nonce reservation and only exercises an existing account binding.
+The callback and eligible API requests authenticate from `X-User-Id` and
+`X-User-Email` directly. The same account lookup and optional auto-provisioning
+logic used by signed requests applies. Redis nonce reservation is skipped.
+The callback issues the normal DeerFlow browser session cookie, while direct API
+requests can authenticate with the identity headers alone.
 
-Set a nonempty HMAC secret when the gateway is ready to perform signed login
-and provision new users. While the secret is blank, use the existing DeerFlow
-session to call `GET /api/v1/auth/me`. The BDC identity headers by themselves
-return 401.
+Set a nonempty HMAC secret when the gateway is ready to sign requests. Signed
+requests continue to require all assertion headers and a fresh Redis nonce.
 
 ## Call APIs through BDC
 

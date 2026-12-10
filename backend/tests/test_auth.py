@@ -2454,7 +2454,8 @@ async def test_bdc_gateway_login_creates_native_session_and_reuses_user(monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("secret", [None, "", " \t"], ids=["unset", "empty", "blank"])
-async def test_bdc_gateway_unsigned_login_over_http(monkeypatch, tmp_path, secret):
+async def test_bdc_gateway_identity_headers_login_over_http(monkeypatch, tmp_path, secret):
+    from fastapi import Request
     from httpx import ASGITransport, AsyncClient
 
     from app.gateway import deps
@@ -2486,12 +2487,27 @@ async def test_bdc_gateway_unsigned_login_over_http(monkeypatch, tmp_path, secre
         await bind_bdc_account(get_session_factory(), user.id, "123456")
         await bind_bdc_account(get_session_factory(), other.id, "234567")
         app = create_app()
+
+        @app.post("/api/bdc-unsigned-test-write")
+        async def write(request: Request):
+            from app.gateway.deps import get_current_user_from_request
+
+            principal = await get_current_user_from_request(request)
+            return {"owner": str(principal.id)}
+
         headers = {"X-User-Id": "123456", "X-User-Email": "existing@example.com"}
         async with AsyncClient(transport=ASGITransport(app=app, client=("192.0.2.10", 20000)), base_url="https://deerflow.test") as client:
-            no_session = await client.get(LOGIN_PATH, headers=headers)
-            assert no_session.status_code == 401
-            assert "access_token" not in no_session.cookies
-            assert (await client.get("/api/v1/auth/me", headers=headers)).status_code == 401
+            gateway_login = await client.get(LOGIN_PATH, headers=headers)
+            assert gateway_login.status_code == 302, gateway_login.text
+            assert "access_token" in gateway_login.cookies
+            client.cookies.clear()
+            gateway_me = await client.get("/api/v1/auth/me", headers=headers)
+            assert gateway_me.status_code == 200, gateway_me.text
+            assert gateway_me.json()["id"] == str(user.id)
+            written = await client.post("/api/bdc-unsigned-test-write", headers=headers)
+            assert written.status_code == 200, written.text
+            assert written.json() == {"owner": str(user.id)}
+            assert (await client.get("/api/v1/auth/me")).status_code == 401
 
             login = await client.post("/api/v1/auth/login/local", data={"username": user.email, "password": "password-for-local-account"})
             assert login.status_code == 200, login.text
@@ -2505,15 +2521,17 @@ async def test_bdc_gateway_unsigned_login_over_http(monkeypatch, tmp_path, secre
             assert "csrf_token" in response.cookies
             assert decode_token(response.cookies["access_token"]).sub == str(user.id)
 
-            for mismatched in (
-                {"X-User-Id": "234567", "X-User-Email": "other@example.com"},
-                {**headers, "X-User-Email": "other@example.com"},
-                {"X-User-Id": "345678", "X-User-Email": "new@example.com"},
-            ):
-                rejected = await client.get(LOGIN_PATH, headers=mismatched)
-                assert rejected.status_code == 403
-                assert "access_token" not in rejected.cookies
-            assert await provider.get_user_by_oauth("bdc-gateway", "345678") is None
+            other_login = await client.get(LOGIN_PATH, headers={"X-User-Id": "234567", "X-User-Email": "other@example.com"})
+            assert other_login.status_code == 302
+            assert decode_token(other_login.cookies["access_token"]).sub == str(other.id)
+
+            same_id_login = await client.get(LOGIN_PATH, headers={**headers, "X-User-Email": "other@example.com"})
+            assert same_id_login.status_code == 302
+            assert decode_token(same_id_login.cookies["access_token"]).sub == str(user.id)
+
+            new_login = await client.get(LOGIN_PATH, headers={"X-User-Id": "345678", "X-User-Email": "new@example.com"})
+            assert new_login.status_code == 302
+            assert await provider.get_user_by_oauth("bdc-gateway", "345678") is not None
 
             invalid = await client.get(LOGIN_PATH, headers={**headers, "X-User-Email": "invalid"})
             assert invalid.status_code == 401
@@ -2585,7 +2603,7 @@ async def test_bdc_gateway_direct_api_requests_use_signed_account(monkeypatch, t
 
             spoofed = {"X-User-Id": "123456", "X-User-Email": email}
             assert (await client.get(me, headers=spoofed)).status_code == 401
-            assert (await client.post(write_path, headers=spoofed)).status_code == 403
+            assert (await client.post(write_path, headers=spoofed)).status_code == 401
 
             signed_write = _bdc_headers("2" * 32, target=write_path, method="POST")
             tampered = await client.post("/api/bdc-test-write?next=%2Fother", headers=signed_write)
