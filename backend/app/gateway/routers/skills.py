@@ -12,12 +12,13 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.datastructures import FormData, Headers, UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
+from app.gateway.auth_disabled import AUTH_SOURCE_PAT
 from app.gateway.authz import (
     _AuthorizationUnavailable,
     _is_internal_caller,
     resolve_skill_authorization,
 )
-from app.gateway.deps import get_config, get_optional_user_from_request, require_admin_user
+from app.gateway.deps import get_config, get_optional_user_from_request, is_admin_user, require_admin_user
 from app.gateway.path_utils import resolve_thread_virtual_path
 from app.gateway.skill_export import ExportClientDisconnected, SkillExportManifestResponse, SkillExportResponse, export_http_error, run_export_work
 from deerflow.agents.lead_agent.prompt import (
@@ -39,7 +40,7 @@ from deerflow.config.extensions_config import (
     set_raw_skill_enabled,
     validate_raw_extensions_config,
 )
-from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.runtime.user_context import get_authenticated_user_id, get_effective_user_id
 from deerflow.skills import Skill
 from deerflow.skills.diagnostics import SkillLoadDiagnostic
 from deerflow.skills.export import SkillExportError, build_skill_export, export_manifest
@@ -53,6 +54,7 @@ from deerflow.skills.security_static_scanner import (
     enforce_static_scan,
 )
 from deerflow.skills.storage import SkillStorage, get_or_new_user_skill_storage
+from deerflow.skills.storage.user_scoped_skill_storage import UserScopedSkillStorage
 from deerflow.skills.types import SKILL_MD_FILE, SkillCategory
 from deerflow.utils.atomic_write import cleanup_failed_atomic_write
 from deerflow.utils.file_io import await_drained
@@ -1045,15 +1047,13 @@ def _write_extensions_skill_state(
     "/skills/{skill_name}",
     response_model=SkillResponse,
     summary="Update Skill",
-    description=("Update a skill's enabled status (admin only). Public skills persist to the shared extensions_config.json; custom/legacy skills persist to per-user storage when available, otherwise to the shared configuration."),
+    description=("Update a skill's enabled status. Signed-in users can toggle their own visible custom skills. Other toggles require an administrator."),
 )
 async def update_skill(skill_name: str, body: SkillUpdateRequest, request: Request, config: AppConfig = Depends(get_config)) -> SkillResponse:
-    # Keep skill toggles admin-only, including user-scoped custom/legacy skills.
-    # Public state uses shared extensions_config.json; custom/legacy state uses
-    # per-user storage when available, falling back to shared config otherwise.
-    # Public toggles clear all users' caches; custom/legacy refresh only the caller,
-    # even in the shared-config fallback (other users' cached state may be stale).
-    await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
+    is_admin = await is_admin_user(request)
+    user_id = get_effective_user_id()
+    if not is_admin and (get_authenticated_user_id() != user_id or getattr(request.state, "auth_source", None) == AUTH_SOURCE_PAT):
+        raise HTTPException(status_code=403, detail=_ADMIN_REQUIRED_DETAIL)
     try:
         skill_name = skill_name.replace("\r\n", "").replace("\n", "")
 
@@ -1066,6 +1066,10 @@ async def update_skill(skill_name: str, body: SkillUpdateRequest, request: Reque
         storage, skills = await asyncio.to_thread(_load_storage_and_skills)
         skill = next((s for s in skills if s.name == skill_name), None)
 
+        # Only this caller's UserScopedSkillStorage can classify a skill as
+        # owned CUSTOM. Shared, hidden and missing entries get the same denial.
+        if not is_admin and (not isinstance(storage, UserScopedSkillStorage) or skill is None or skill.category != SkillCategory.CUSTOM or not await _filter_visible_skills(request, config, [skill])):
+            raise HTTPException(status_code=403, detail=_ADMIN_REQUIRED_DETAIL)
         if skill is None:
             raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found")
 
@@ -1083,8 +1087,6 @@ async def update_skill(skill_name: str, body: SkillUpdateRequest, request: Reque
                 )
             else:
                 # CUSTOM / LEGACY: write per-user state
-                from deerflow.skills.storage.user_scoped_skill_storage import UserScopedSkillStorage
-
                 if isinstance(storage, UserScopedSkillStorage):
                     await asyncio.to_thread(storage.set_skill_enabled_state, skill_name, body.enabled)
                 else:
@@ -1115,7 +1117,6 @@ async def update_skill(skill_name: str, body: SkillUpdateRequest, request: Reque
                 await asyncio.to_thread(clear_skills_system_prompt_cache)
                 await _publish_skills_cache_reset(None)
             else:
-                user_id = get_effective_user_id()
                 await refresh_user_skills_system_prompt_cache_async(user_id)
                 await _publish_skills_cache_reset(user_id)
 
@@ -1133,5 +1134,5 @@ async def update_skill(skill_name: str, body: SkillUpdateRequest, request: Reque
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Failed to update skill {skill_name}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to update skill: {str(e)}")
+        logger.error("Failed to update skill %s", skill_name, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to update skill: an internal error occurred.") from e

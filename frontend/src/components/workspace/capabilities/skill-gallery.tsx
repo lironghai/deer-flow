@@ -315,7 +315,7 @@ function SkillList({ skills, query }: { skills: Skill[]; query: string }) {
                   checked={skill.enabled}
                   disabled={
                     env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true" ||
-                    !isAdmin ||
+                    (!isAdmin && (!user || skill.category !== "custom")) ||
                     isEnabling
                   }
                   onCheckedChange={(enabled) =>

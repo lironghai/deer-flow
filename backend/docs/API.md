@@ -1240,7 +1240,9 @@ PUT /api/skills/{skill_name}
 Content-Type: application/json
 ```
 
-Requires an authenticated admin session.
+An authenticated user can toggle their own visible custom skills. The
+Gateway stores this preference for the caller and refreshes their skill cache.
+Public, legacy and managed integration skill toggles require an administrator.
 
 **Request Body:**
 ```json
@@ -1249,7 +1251,9 @@ Requires an authenticated admin session.
 }
 ```
 
-**Response:** the updated skill. An unknown `skill_name` returns `404`.
+**Response:** the updated skill. An unknown `skill_name` returns `404` for
+administrators. For other users, missing skills and skills outside their
+allowed scope both return `403`.
 ```json
 {
   "name": "pdf-processing",

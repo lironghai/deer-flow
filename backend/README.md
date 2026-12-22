@@ -170,7 +170,7 @@ to a boundary (SQLite) or causing the search to fail (PostgreSQL).
 | `GET/PUT /api/mcp/config` | Manage MCP server configurations |
 | `POST /api/mcp/cache/reset` | Reset cached MCP tools so they reload on next use |
 | `GET /api/skills` | List skills visible to the caller |
-| `PUT /api/skills/{skill_name}` | Enable or disable a skill (admin only) |
+| `PUT /api/skills/{skill_name}` | Enable or disable an owned custom skill, or manage other skill categories as an admin |
 | `POST /api/skills/install` | Install skill from `.skill` archive |
 | `GET /api/memory` | Retrieve memory data |
 | `POST /api/memory/reload` | Force memory reload |

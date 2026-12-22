@@ -1,21 +1,4 @@
-"""Authorization regression tests for the skills router.
-
-Custom skill SKILL.md content is injected into every user's agent system
-prompt. The mutating endpoints that write global shared state (install,
-toggle PUBLIC skills, edit/delete custom skill content, and the endpoints
-that expose raw custom-skill content/history) must be admin-only, matching
-the MCP router which guards the equivalent global extensions_config mutations
-with ``require_admin_user``.
-
-Under per-user skill isolation, ``list_custom_skills`` is open to all
-authenticated users (they see only their own custom skills), but all other
-custom-skill endpoints remain admin-only because they write global state
-(install writes to the shared archive, toggle writes extensions_config.json
-for PUBLIC skills, and edit/delete modify the on-disk skill tree).
-
-These tests pin the access-control boundary: a normal authenticated
-(non-admin) user must receive 403 on every guarded endpoint.
-"""
+"""Authorization and per-user state regression tests for the skills router."""
 
 from __future__ import annotations
 
@@ -28,34 +11,42 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.gateway.auth.models import User
+from app.gateway.auth_disabled import AUTH_SOURCE_SESSION
 from app.gateway.deps import get_config
 from app.gateway.routers import skills as skills_router
 from deerflow.config.authorization_config import AuthorizationConfig
+from deerflow.config.paths import Paths
+from deerflow.runtime.user_context import bind_authenticated_user
+from deerflow.skills.storage import get_or_new_user_skill_storage
 
 
 def _make_user(system_role: str) -> User:
     return User(email=f"{system_role}-test@example.com", password_hash="x", system_role=system_role, id=uuid4())
 
 
-def _make_app(*, system_role: str) -> FastAPI:
+def _make_app(*, system_role: str, user: User | None = None) -> FastAPI:
     config = SimpleNamespace(
         skills=SimpleNamespace(get_skills_path=lambda: "/tmp/skills", container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage"),
         skill_evolution=SimpleNamespace(enabled=True, moderation_model_name=None),
+        authorization=AuthorizationConfig(enabled=False),
     )
-    app = make_authed_test_app(user_factory=lambda: _make_user(system_role))
+    app = make_authed_test_app(user_factory=lambda: user or _make_user(system_role), bind_current_user=user is not None)
+    if user is not None:
+
+        @app.middleware("http")
+        async def bind_verified_user(request, call_next):
+            request.state.auth_source = AUTH_SOURCE_SESSION
+            with bind_authenticated_user(str(user.id)):
+                return await call_next(request)
+
     app.state.config = config
     app.dependency_overrides[get_config] = lambda: config
     app.include_router(skills_router.router)
     return app
 
 
-# (method, path, json_body) for every endpoint that must require admin.
-# Under per-user skill isolation, list_custom_skills is open to normal users
-# (they see only their own skills), so it is NOT in this list.
-# All other mutating endpoints write/read global shared state and must be
-# admin-only. PUT /api/skills/{name} is included: toggling enabled writes
-# the shared extensions_config.json (for PUBLIC skills) and changes every
-# tenant's injected skill set.
+# Skill management requests that must reject an unverified caller. The
+# general toggle also rejects authenticated members for non-owned skills.
 _GUARDED_ENDPOINTS = [
     ("post", "/api/skills/install", {"thread_id": "t1", "path": "mnt/user-data/outputs/x.skill"}),
     ("post", "/api/skills/reload", None),
@@ -68,7 +59,7 @@ _GUARDED_ENDPOINTS = [
 ]
 
 
-def test_non_admin_is_forbidden_on_all_mutating_skills_endpoints():
+def test_non_admin_without_verified_owner_context_cannot_manage_skills():
     """A normal (non-admin) authenticated user must get 403, never 200/500.
 
     403 proves the admin guard fired before any business logic ran. If the
@@ -139,6 +130,65 @@ def test_basic_skill_listing_stays_open_to_normal_users(monkeypatch):
         assert client.get("/api/skills").status_code == 200
         assert client.get("/api/skills/custom").status_code == 200
         assert client.get("/api/skills/demo").status_code == 200
+
+
+def test_member_can_toggle_only_own_visible_custom_skills(monkeypatch, tmp_path):
+    owner, other = _make_user("user"), _make_user("user")
+    owner_app = _make_app(system_role="user", user=owner)
+    other_app = _make_app(system_role="user", user=other)
+    paths = Paths(base_dir=tmp_path / "home")
+    shared_root = tmp_path / "shared"
+    config_file = tmp_path / "extensions_config.json"
+    config_file.write_text('{"skills": {}}', encoding="utf-8")
+    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: paths)
+    monkeypatch.setattr(skills_router.ExtensionsConfig, "resolve_config_path", staticmethod(lambda _config_path=None: config_file))
+    for app in (owner_app, other_app):
+        app.state.config.skills.get_skills_path = lambda: shared_root
+
+    owner_storage, other_storage = (get_or_new_user_skill_storage(str(user.id), app_config=app.state.config) for user, app in ((owner, owner_app), (other, other_app)))
+
+    def add_skill(root, name):
+        path = root / name / "SKILL.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"---\nname: {name}\ndescription: Test skill\n---\n", encoding="utf-8", newline="\n")
+
+    add_skill(owner_storage.get_user_custom_root(), "personal")
+    add_skill(owner_storage.get_user_custom_root(), "hidden")
+    add_skill(other_storage.get_user_custom_root(), "personal")
+    add_skill(other_storage.get_user_custom_root(), "other-only")
+    add_skill(shared_root / "public", "shared")
+    add_skill(paths.integration_skills_dir(), "integration")
+
+    class SkillPolicy:
+        def filter_resources(self, principal, resource, names):
+            return [name for name in names if name != "hidden"]
+
+    monkeypatch.setattr(skills_router, "resolve_skill_authorization", lambda *_args, **_kwargs: (SkillPolicy(), object()))
+    refreshed, published = [], []
+
+    async def refresh(user_id):
+        refreshed.append(user_id)
+
+    async def publish(user_id):
+        published.append(user_id)
+
+    monkeypatch.setattr(skills_router, "refresh_user_skills_system_prompt_cache_async", refresh)
+    monkeypatch.setattr(skills_router, "_publish_skills_cache_reset", publish)
+
+    with TestClient(owner_app) as client:
+        for name in ("shared", "integration", "other-only", "hidden", "missing"):
+            assert client.put(f"/api/skills/{name}", json={"enabled": False}).status_code == 403
+
+        for enabled in (False, True):
+            response = client.put("/api/skills/personal", json={"enabled": enabled})
+            assert response.status_code == 200, response.text
+            assert response.json()["enabled"] is enabled
+            assert owner_storage.get_skill_enabled_state("personal") is enabled
+            with TestClient(other_app) as other_client:
+                assert other_client.get("/api/skills/personal").json()["enabled"] is True
+
+    assert refreshed == published == [str(owner.id), str(owner.id)]
+    assert json.loads(config_file.read_text(encoding="utf-8")) == {"skills": {}}
 
 
 def test_enable_toggle_allowed_for_admin(monkeypatch, tmp_path):
