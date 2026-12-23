@@ -35,7 +35,7 @@ def _skill_content(name: str, marker: str = "v1") -> str:
 def _write_skill(root: Path, name: str, marker: str = "v1") -> Path:
     target = root / name / "SKILL.md"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(_skill_content(name, marker), encoding="utf-8")
+    target.write_text(_skill_content(name, marker), encoding="utf-8", newline="\n")
     return target
 
 
@@ -385,6 +385,102 @@ def test_per_user_toggle_removes_custom_skill_before_returning(projection_env) -
     env.storage.set_skill_enabled_state("demo-skill", False)
 
     assert not (projected.custom / "demo-skill").exists()
+
+
+def test_toggle_only_copies_newly_enabled_packages(projection_env, monkeypatch, caplog) -> None:
+    env = projection_env
+    _write_skill(env.paths.user_custom_skills_dir("alice"), "keep")
+    provider = env.paths.integration_skills_dir() / "lark-cli"
+    source = _write_skill(provider, "lark-wiki")
+    (source.parent / "guide.txt").write_text("guide", encoding="utf-8")
+    _write_skill(provider, "lark-doc")
+    paths = rebuild_skill_projections(env.storage)
+    target = paths.integrations / "lark-cli" / "lark-wiki"
+    copied = []
+    copy = shutil.copy2
+
+    def record_copy(src, dst, **kwargs):
+        copied.append(Path(src).name)
+        return copy(src, dst, **kwargs)
+
+    monkeypatch.setattr(shutil, "copy2", record_copy)
+    caplog.set_level("INFO", logger=projection.__name__)
+    env.storage.set_skill_enabled_state("lark-wiki", False)
+    assert not target.exists()
+    # Directory timestamps can settle after the manifest write on shared storage.
+    os.utime(target.parent, (1000, 1000))
+    ensure_skill_projections(env.storage)
+    assert copied == []
+    env.storage.set_skill_enabled_state("lark-wiki", True)
+    assert (target / "guide.txt").read_text(encoding="utf-8") == "guide"
+    assert not source.samefile(target / "SKILL.md")
+    env.storage.set_skill_enabled_state("lark-wiki", True)
+    ensure_skill_projections(env.storage)
+    assert sorted(copied) == ["SKILL.md", "guide.txt"]
+    assert "mode=incremental" in caplog.text
+    assert "lock_ms=" in caplog.text and "state_ms=" in caplog.text and "publish_ms=" in caplog.text
+
+
+def test_toggle_does_not_certify_concurrent_source_edit(projection_env, monkeypatch) -> None:
+    env = projection_env
+    root = env.paths.user_custom_skills_dir("alice")
+    _write_skill(root, "alpha")
+    _write_skill(root, "beta")
+    paths = rebuild_skill_projections(env.storage)
+    write = env.storage._write_skill_states
+
+    def edit_during_write(states):
+        write(states)
+        _write_skill(root, "alpha", "concurrent replacement")
+
+    monkeypatch.setattr(env.storage, "_write_skill_states", edit_during_write)
+    env.storage.set_skill_enabled_state("beta", False)
+    assert "concurrent replacement" in (paths.custom / "alpha" / "SKILL.md").read_text(encoding="utf-8")
+    assert not (paths.custom / "beta").exists()
+
+
+def test_enable_copy_failure_clears_scope_and_next_ensure_repairs(projection_env) -> None:
+    env = projection_env
+    _write_skill(env.skills_root / "custom" / "team", "demo")
+    _write_skill(env.skills_root / "custom", "keep")
+    paths = rebuild_skill_projections(env.storage)
+    env.storage.set_skill_enabled_state("demo", False)
+    with patch.object(shutil, "copy2", side_effect=OSError("copy failed")) as copy:
+        with pytest.raises(OSError, match="copy failed"):
+            env.storage.set_skill_enabled_state("demo", True)
+        assert copy.called
+    assert not list(paths.legacy.iterdir())
+    assert not (paths.legacy.parent / ".projection-manifest.json").exists()
+    ensure_skill_projections(env.storage)
+    assert (paths.legacy / "team" / "demo" / "SKILL.md").is_file()
+
+
+def test_toggle_repairs_drift_and_respects_global_disable(projection_env) -> None:
+    env = projection_env
+    root = env.paths.user_custom_skills_dir("alice")
+    source = _write_skill(root, "keep")
+    _write_skill(root, "target")
+    paths = rebuild_skill_projections(env.storage)
+    rogue = _write_skill(paths.custom, "rogue")
+    env.storage.set_skill_enabled_state("target", False)
+    assert not rogue.exists()
+    source.write_text(_skill_content("keep", "new version"), encoding="utf-8")
+    env.extensions.skills["target"] = SkillStateConfig(enabled=False)
+    env.storage.set_skill_enabled_state("target", True)
+    assert not (paths.custom / "target").exists()
+    assert "new version" in (paths.custom / "keep" / "SKILL.md").read_text(encoding="utf-8")
+    env.storage.set_skill_enabled_state("target", True)
+    assert not (paths.custom / "target").exists()
+
+
+def test_catalog_reads_one_user_state_snapshot_per_scan(projection_env) -> None:
+    storage = projection_env.storage
+    for name in ("alpha", "beta", "gamma"):
+        _write_skill(projection_env.paths.user_custom_skills_dir("alice"), name)
+    storage._write_skill_states({"alpha": {"enabled": False}})
+    with patch.object(storage, "_read_skill_states", wraps=storage._read_skill_states) as read_states:
+        assert {s.name for s in storage.load_skills(enabled_only=True)} == {"beta", "gamma"}
+        assert read_states.call_count == 1
 
 
 def test_managed_integration_projection_is_filtered_per_user(projection_env) -> None:
@@ -879,36 +975,22 @@ def test_thread_projection_revokes_removed_skill_before_repopulation(projection_
     assert not (projected.public / "beta").exists()
 
 
-def test_disabling_custom_skill_hides_only_target_while_rebuilding(projection_env, monkeypatch) -> None:
+def test_disabling_custom_skill_hides_only_target_before_state_write(projection_env, monkeypatch) -> None:
     env = projection_env
     env.storage.write_custom_skill("alpha", "SKILL.md", _skill_content("alpha"))
     env.storage.write_custom_skill("beta", "SKILL.md", _skill_content("beta"))
     projected = rebuild_skill_projections(env.storage)
 
-    from deerflow.skills import projection as projection_module
+    write = env.storage._write_skill_states
 
-    real_stage_skill = projection_module._stage_skill
-    staging_started = Event()
-    release_staging = Event()
+    def check_visibility(states):
+        assert (projected.custom / "alpha" / "SKILL.md").is_file()
+        assert not (projected.custom / "beta").exists()
+        write(states)
 
-    def _delayed_stage_skill(*args, **kwargs):
-        if not staging_started.is_set():
-            staging_started.set()
-            assert release_staging.wait(timeout=5)
-        return real_stage_skill(*args, **kwargs)
-
-    monkeypatch.setattr(projection_module, "_stage_skill", _delayed_stage_skill)
-
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        disable_future = executor.submit(env.storage.set_skill_enabled_state, "beta", False)
-        assert staging_started.wait(timeout=5)
-        alpha_remained_visible = (projected.custom / "alpha" / "SKILL.md").is_file()
-        beta_was_hidden = not (projected.custom / "beta").exists()
-        release_staging.set()
-        disable_future.result(timeout=5)
-
-    assert alpha_remained_visible
-    assert beta_was_hidden
+    monkeypatch.setattr(env.storage, "_write_skill_states", check_visibility)
+    env.storage.set_skill_enabled_state("beta", False)
+    assert not env.storage.get_skill_enabled_state("beta")
 
 
 def test_disabling_namespaced_skill_hides_its_real_projection_path(projection_env) -> None:

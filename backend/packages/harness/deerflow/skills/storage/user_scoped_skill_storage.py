@@ -158,7 +158,10 @@ class UserScopedSkillStorage(LocalSkillStorage):
 
         Default is ``True`` (newly created skills are enabled by default).
         """
-        states = self._read_skill_states()
+        return self._enabled_in_snapshot(self._read_skill_states(), skill_name)
+
+    @staticmethod
+    def _enabled_in_snapshot(states: dict[str, dict[str, bool]], skill_name: str) -> bool:
         entry = states.get(skill_name)
         if entry is None:
             return True
@@ -166,8 +169,9 @@ class UserScopedSkillStorage(LocalSkillStorage):
 
     def set_skill_enabled_state(self, skill_name: str, enabled: bool) -> None:
         """Set the enabled state for a custom/legacy skill and persist."""
-        removal_names = (skill_name,) if not enabled else ()
-        with self._skill_projection_mutation(remove_names=removal_names, names=(skill_name,)):
+        from deerflow.skills.projection import skill_projection_mutation
+
+        with skill_projection_mutation(self, "user", mutation_names=(skill_name,), toggle=(skill_name, enabled)):
             states = self._read_skill_states()
             states[skill_name] = {"enabled": enabled}
             self._write_skill_states(states)
@@ -232,8 +236,10 @@ class UserScopedSkillStorage(LocalSkillStorage):
 
         try:
             extensions_config = ExtensionsConfig.from_file()
+            # One consistent snapshot per scan. Never cache it across requests.
+            states = self._read_skill_states()
             skills = [
-                dataclasses.replace(s, enabled=self.get_skill_enabled_state(s.name) and extensions_config.is_skill_enabled(s.name, s.category.value if hasattr(s.category, "value") else s.category))
+                dataclasses.replace(s, enabled=self._enabled_in_snapshot(states, s.name) and extensions_config.is_skill_enabled(s.name, s.category.value if hasattr(s.category, "value") else s.category))
                 if dataclasses.is_dataclass(s) and not isinstance(s, type) and (s.category.value if hasattr(s.category, "value") else s.category) != SkillCategory.PUBLIC.value
                 else s
                 for s in skills

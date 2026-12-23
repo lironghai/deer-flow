@@ -361,6 +361,7 @@ def _update_tree_digest(
     label: str,
     *,
     follow_package_directory_symlinks: bool = False,
+    projected: bool = False,
 ) -> None:
     """Hash directory metadata (inode/mode/size/mtime), not file contents.
 
@@ -399,6 +400,11 @@ def _update_tree_digest(
             elif entry.is_dir(follow_symlinks=False):
                 kind = "dir"
                 child_dirs.append((Path(entry.path), relative))
+                if projected:
+                    # Namespace timestamps and sizes can settle after a rename or
+                    # removal. Sign the directory identity, mode and all children.
+                    digest.update(f"{label}:{relative.as_posix()}:dir:{metadata.st_ino}:{metadata.st_mode}\0".encode(errors="surrogatepass"))
+                    continue
             else:
                 kind = "file"
             digest.update((f"{label}:{relative.as_posix()}:{kind}:{metadata.st_ino}:{metadata.st_mode}:{metadata.st_size}:{metadata.st_mtime_ns}\0").encode(errors="surrogatepass"))
@@ -413,6 +419,11 @@ def _extensions_state() -> dict:
 
 
 def _source_signature(storage: SkillStorage, scope: str) -> str:
+    return _source_signatures(storage, scope)[0]
+
+
+def _source_signatures(storage: SkillStorage, scope: str, toggle: tuple[str, bool] | None = None) -> tuple[str, str | None]:
+    """Predict the signature after exactly one state change with the same tree walk."""
     digest = hashlib.sha256()
     host_root = storage.get_skills_root_path()
     if scope == "public":
@@ -443,8 +454,19 @@ def _source_signature(storage: SkillStorage, scope: str) -> str:
         }
     else:  # pragma: no cover - internal invariant
         raise ValueError(f"Unknown skill projection scope: {scope}")
-    digest.update(json.dumps(state, sort_keys=True, separators=(",", ":")).encode())
-    return digest.hexdigest()
+
+    def signature() -> str:
+        snapshot = digest.copy()
+        snapshot.update(json.dumps(state, sort_keys=True, separators=(",", ":")).encode())
+        return snapshot.hexdigest()
+
+    before = signature()
+    if toggle is None:
+        return before, None
+    name, enabled = toggle
+    key = "extensions" if scope == "public" else "user"
+    state[key] = {**state[key], name: {"enabled": enabled}}
+    return before, signature()
 
 
 def _manifest_path(scope_root: Path) -> Path:
@@ -534,11 +556,11 @@ def _view_signature(paths: SkillProjectionPaths, scope: str) -> str:
         return _thread_view_signature(paths)
     digest = hashlib.sha256()
     if scope == "public":
-        _update_tree_digest(digest, paths.public, "public_view")
+        _update_tree_digest(digest, paths.public, "public_view", projected=True)
     elif scope == "user":
-        _update_tree_digest(digest, paths.custom, "custom_view")
-        _update_tree_digest(digest, paths.legacy, "legacy_view")
-        _update_tree_digest(digest, paths.integrations, "integrations_view")
+        _update_tree_digest(digest, paths.custom, "custom_view", projected=True)
+        _update_tree_digest(digest, paths.legacy, "legacy_view", projected=True)
+        _update_tree_digest(digest, paths.integrations, "integrations_view", projected=True)
     else:  # pragma: no cover - internal invariant
         raise ValueError(f"Unknown skill projection scope: {scope}")
     return digest.hexdigest()
@@ -1236,6 +1258,52 @@ def _ensure_skill_projections(storage: SkillStorage) -> SkillProjectionPaths:
     return paths
 
 
+def _toggle_baseline(storage: SkillStorage, paths: SkillProjectionPaths, scope: str, scope_root: Path, toggle: tuple[str, bool]) -> tuple[str | None, str]:
+    """Only reuse a view proven current before the state file changes."""
+    manifest = _read_manifest(scope_root)
+    if not manifest or manifest.get("version") != _MANIFEST_VERSION:
+        return None, "manifest"
+    before, expected = _source_signatures(storage, scope, toggle)
+    if manifest.get("source_signature") != before:
+        return None, "source"
+    if manifest.get("view_signature") != _view_signature(paths, scope):
+        return None, "view"
+    return expected, "current"
+
+
+def _publish_enabled_packages(storage: SkillStorage, scope: str, roots: dict[SkillCategory, Path], name: str) -> bool:
+    """Publish only missing packages under stable roots. Honor effective state and namespaces."""
+    skills = _load_public_skills(storage, enabled_only=False) if scope == "public" else storage.load_skills(enabled_only=False)
+    matches = [skill for skill in skills if skill.name == name and skill.category in roots]
+    if not matches:
+        return False
+    for skill in matches:
+        relative = skill.relative_path
+        _validate_projection_relative_path(relative)
+        root = extended_length_path(roots[skill.category])
+        target = root / relative
+        parent = root
+        for part in relative.parts[:-1]:
+            parent /= part
+            if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+                return False
+        if target.is_symlink():
+            return False
+        if not skill.enabled:
+            _remove_projection_relative(root, relative)
+            continue
+        if target.is_dir():
+            continue
+        boundaries = _category_boundaries(skills, skill.category)
+        nested = {path.relative_to(relative) for path in boundaries if path != relative and path.is_relative_to(relative)}
+        with tempfile.TemporaryDirectory(prefix=".enable-", dir=root.parent) as tmp:
+            staged = Path(tmp) / "package"
+            _stage_skill(skill.skill_dir, staged, nested)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            staged.replace(target)
+    return True
+
+
 @contextmanager
 def skill_projection_mutation(
     storage: SkillStorage,
@@ -1244,6 +1312,7 @@ def skill_projection_mutation(
     remove: tuple[tuple[SkillCategory, Path], ...] = (),
     remove_names: tuple[str, ...] = (),
     mutation_names: tuple[str, ...] = (),
+    toggle: tuple[str, bool] | None = None,
 ) -> Iterator[None]:
     """Hold a projection scope lock across a source/state mutation."""
     if not isinstance(storage.get_skills_root_path(), Path):
@@ -1274,6 +1343,11 @@ def skill_projection_mutation(
     else:
         raise ValueError(f"Unknown skill projection scope: {scope}")
 
+    if toggle is not None:
+        if remove or remove_names:
+            raise ValueError("A skill toggle cannot be combined with other removals")
+        if not toggle[1]:
+            remove_names = (toggle[0],)
     removals: set[tuple[Path, Path]] = set()
     for category, relative_path in remove:
         root = category_roots.get(category)
@@ -1284,7 +1358,11 @@ def skill_projection_mutation(
 
     from deerflow.skills.mutations.guard import managed_name_writes
 
+    started = time.perf_counter()
     with managed_name_writes(storage, mutation_names), _projection_lock(scope_root):
+        locked = time.perf_counter()
+        expected, reason = _toggle_baseline(storage, paths, scope, scope_root, toggle) if toggle else (None, "mutation")
+        checked = time.perf_counter()
         if remove_names:
             names = set(remove_names)
             skills = _load_public_skills(storage, enabled_only=False) if scope == "public" else storage.load_skills(enabled_only=False)
@@ -1299,11 +1377,44 @@ def skill_projection_mutation(
             extended_length_path(_manifest_path(scope_root)).unlink(missing_ok=True)
             for root, relative_path in removals:
                 _remove_projection_relative(root, relative_path)
+            removed = time.perf_counter()
             from deerflow.skills.mutations.guard import managed_writer
 
             with managed_writer(storage, mutation_names):
                 yield
-            rebuild()
+            written = time.perf_counter()
+            if toggle is None:
+                rebuild()
+                return
+
+            name, enabled = toggle
+            if expected is not None:
+                # A disable already withdrew every matching path before the write.
+                matched = _publish_enabled_packages(storage, scope, category_roots, name) if enabled else bool(removals)
+                if not matched:
+                    reason = "catalog"
+                elif _source_signature(storage, scope) != expected:
+                    # Pack installs and external edits need not take this user's lock.
+                    reason = "concurrent_change"
+                else:
+                    _write_manifest(scope_root, expected, _view_signature(paths, scope))
+            if reason != "current":
+                rebuild()
+            finished = time.perf_counter()
+            logger.info(
+                "skill_projection_toggle skill=%r enabled=%s scope=%s mode=%s reason=%s lock_ms=%.1f validate_ms=%.1f remove_ms=%.1f state_ms=%.1f publish_ms=%.1f total_ms=%.1f",
+                name,
+                enabled,
+                scope,
+                "incremental" if reason == "current" else "full",
+                reason,
+                (locked - started) * 1000,
+                (checked - locked) * 1000,
+                (removed - checked) * 1000,
+                (written - removed) * 1000,
+                (finished - written) * 1000,
+                (finished - started) * 1000,
+            )
         except Exception:
             _clear_projection_scope(scope_root, *category_roots.values())
             raise

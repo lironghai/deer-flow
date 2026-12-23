@@ -1257,6 +1257,18 @@ An authenticated user can toggle their own visible custom skills. The
 Gateway stores this preference for the caller and refreshes their skill cache.
 Public, legacy and managed integration skill toggles require an administrator.
 
+The Gateway waits for the state write, the enabled-only filesystem view and
+the cache reset before reporting success. With a current projection manifest,
+disabling removes the matching packages and enabling copies only missing,
+effectively enabled packages. Missing or stale manifests trigger a rebuild
+of the affected scope. Other users' private views and active sandbox snapshots
+are not rewritten by this request.
+
+For latency investigations, correlate the Gateway's `skill_toggle` log
+(catalog scan, persistence, cache reset, reload and total milliseconds) with
+`skill_projection_toggle` (lock wait, validation, removal, state write and
+publication). Projection time is included in persistence time.
+
 **Request Body:**
 ```json
 {

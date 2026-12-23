@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import tempfile
+import time
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import suppress
 from pathlib import Path
@@ -1014,8 +1015,7 @@ def _write_extensions_skill_state(
     from deerflow.skills.projection import skill_projection_mutation
     from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
 
-    removal_names = (skill_name,) if not enabled else ()
-    projection_update = skill_projection_mutation(storage, "public", remove_names=removal_names) if rebuild_public_projection and isinstance(storage, LocalSkillStorage) else nullcontext()
+    projection_update = skill_projection_mutation(storage, "public", toggle=(skill_name, enabled)) if rebuild_public_projection and isinstance(storage, LocalSkillStorage) else nullcontext()
     config_path = ExtensionsConfig.resolve_config_path()
     if config_path is None:
         config_path = ExtensionsConfig.default_config_path()
@@ -1050,6 +1050,7 @@ def _write_extensions_skill_state(
     description=("Update a skill's enabled status. Signed-in users can toggle their own visible custom skills. Other toggles require an administrator."),
 )
 async def update_skill(skill_name: str, body: SkillUpdateRequest, request: Request, config: AppConfig = Depends(get_config)) -> SkillResponse:
+    started = time.perf_counter()
     is_admin = await is_admin_user(request)
     user_id = get_effective_user_id()
     if not is_admin and (get_authenticated_user_id() != user_id or getattr(request.state, "auth_source", None) == AUTH_SOURCE_PAT):
@@ -1063,7 +1064,9 @@ async def update_skill(skill_name: str, body: SkillUpdateRequest, request: Reque
             storage = _get_user_skill_storage(config)
             return storage, storage.load_skills(enabled_only=False)
 
+        scan_start = time.perf_counter()
         storage, skills = await asyncio.to_thread(_load_storage_and_skills)
+        scanned = time.perf_counter()
         skill = next((s for s in skills if s.name == skill_name), None)
 
         # Only this caller's UserScopedSkillStorage can classify a skill as
@@ -1073,7 +1076,9 @@ async def update_skill(skill_name: str, body: SkillUpdateRequest, request: Reque
         if skill is None:
             raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found")
 
-        async def _persist_state() -> None:
+        persist_start = time.perf_counter()
+
+        async def _persist_state() -> float:
             # PUBLIC skills → global extensions_config.json (shared state).
             # CUSTOM / LEGACY skills → per-user _skill_states.json (isolated state)
             # so that two users with same-named custom skills can toggle independently.
@@ -1101,6 +1106,7 @@ async def update_skill(skill_name: str, body: SkillUpdateRequest, request: Reque
                         rebuild_public_projection=False,
                     )
 
+            persisted = time.perf_counter()
             # PUBLIC skill enabled state lives in the global extensions_config.json
             # and affects every user, so the prompt cache for ALL users must be
             # invalidated. CUSTOM/LEGACY drops only the caller's cache, including the
@@ -1119,8 +1125,10 @@ async def update_skill(skill_name: str, body: SkillUpdateRequest, request: Reque
             else:
                 await refresh_user_skills_system_prompt_cache_async(user_id)
                 await _publish_skills_cache_reset(user_id)
+            return persisted
 
-        await await_drained(_drain_skill_mutation("state update", _persist_state))
+        persisted = await await_drained(_drain_skill_mutation("state update", _persist_state))
+        refreshed = time.perf_counter()
 
         skills = await asyncio.to_thread(_load_user_skills, config)
         updated_skill = next((s for s in skills if s.name == skill_name), None)
@@ -1128,7 +1136,18 @@ async def update_skill(skill_name: str, body: SkillUpdateRequest, request: Reque
         if updated_skill is None:
             raise HTTPException(status_code=500, detail=f"Failed to reload skill '{skill_name}' after update")
 
-        logger.info(f"Skill '{skill_name}' enabled status updated to {body.enabled}")
+        finished = time.perf_counter()
+        logger.info(
+            "skill_toggle skill=%r enabled=%s category=%s scan_ms=%.1f persist_ms=%.1f cache_ms=%.1f reload_ms=%.1f total_ms=%.1f",
+            skill_name,
+            body.enabled,
+            skill.category,
+            (scanned - scan_start) * 1000,
+            (persisted - persist_start) * 1000,
+            (refreshed - persisted) * 1000,
+            (finished - refreshed) * 1000,
+            (finished - started) * 1000,
+        )
         return _skill_to_response(updated_skill)
 
     except HTTPException:

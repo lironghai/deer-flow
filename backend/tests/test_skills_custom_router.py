@@ -1119,6 +1119,8 @@ def test_custom_skill_delete_fails_when_skill_dir_removal_fails(monkeypatch, tmp
 
 def test_update_skill_refreshes_prompt_cache_before_return(monkeypatch, tmp_path):
     config_path = tmp_path / "extensions_config.json"
+    config_path.write_text('{"mcpServers": {}, "skills": {}}', encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_path))
     enabled_state = {"value": True}
     refresh_calls = []
     per_user_writes: list[tuple[str, bool]] = []
@@ -1149,12 +1151,6 @@ def test_update_skill_refreshes_prompt_cache_before_return(monkeypatch, tmp_path
     async def _refresh(user_id: str):
         refresh_calls.append(("refresh", user_id))
 
-    # Mock storage must be a UserScopedSkillStorage instance so the
-    # router takes the per-user ``set_skill_enabled_state`` branch.
-    # We patch the symbol on the storage module because the router
-    # function imports ``UserScopedSkillStorage`` lazily from there.
-    from deerflow.skills.storage import user_scoped_skill_storage as uss_module
-
     class _FakeUserScopedStorage:
         def __init__(self, *args, **kwargs) -> None:
             self._load = _load_skills
@@ -1166,16 +1162,11 @@ def test_update_skill_refreshes_prompt_cache_before_return(monkeypatch, tmp_path
         def set_skill_enabled_state(self, name: str, enabled: bool) -> None:
             self._write(name, enabled)
 
-    monkeypatch.setattr(uss_module, "UserScopedSkillStorage", _FakeUserScopedStorage)
-    # The router also calls ``isinstance(storage, UserScopedSkillStorage)``
-    # against the symbol it imported; monkeypatch the symbol on the
-    # storage module so the isinstance check accepts our mock.
-    monkeypatch.setattr("deerflow.skills.storage.user_scoped_skill_storage.UserScopedSkillStorage", _FakeUserScopedStorage)
+    monkeypatch.setattr(skills_router, "UserScopedSkillStorage", _FakeUserScopedStorage)
     mock_storage = _FakeUserScopedStorage()
     monkeypatch.setattr(skills_router, "_get_user_skill_storage", lambda cfg: mock_storage)
     monkeypatch.setattr(skills_router, "get_effective_user_id", lambda: "default")
     monkeypatch.setattr("app.gateway.routers.skills.reload_extensions_config", lambda: None)
-    monkeypatch.setattr(skills_router.ExtensionsConfig, "resolve_config_path", staticmethod(lambda config_path=None: config_path))
     monkeypatch.setattr("app.gateway.routers.skills.refresh_user_skills_system_prompt_cache_async", _refresh)
 
     app = _make_test_app(SimpleNamespace())
@@ -1188,7 +1179,7 @@ def test_update_skill_refreshes_prompt_cache_before_return(monkeypatch, tmp_path
     assert refresh_calls == [("refresh", "default")]
     # CUSTOM skills write to per-user state (not extensions_config.json).
     assert per_user_writes == [("demo-skill", False)]
-    assert not config_path.exists() or json.loads(config_path.read_text(encoding="utf-8")) == {"mcpServers": {}, "skills": {}}
+    assert json.loads(config_path.read_text(encoding="utf-8")) == {"mcpServers": {}, "skills": {}}
 
 
 def test_public_skill_toggle_clears_all_users_cache(monkeypatch, tmp_path):
@@ -1316,7 +1307,7 @@ def test_public_skill_toggle_creates_missing_extensions_config_at_project_root(m
     assert not (backend_dir.parent / "extensions_config.json").exists()
 
 
-def test_public_skill_toggle_rebuilds_projection_before_response(monkeypatch, tmp_path):
+def test_public_skill_toggle_updates_projection_before_response(monkeypatch, tmp_path, caplog):
     from deerflow.config.extensions_config import ExtensionsConfig, SkillStateConfig, reset_extensions_config, set_extensions_config
     from deerflow.config.paths import Paths
     from deerflow.skills.projection import rebuild_skill_projections
@@ -1325,6 +1316,9 @@ def test_public_skill_toggle_rebuilds_projection_before_response(monkeypatch, tm
     skill_file = skills_root / "public" / "public-skill" / "SKILL.md"
     skill_file.parent.mkdir(parents=True)
     skill_file.write_text(_skill_content("public-skill"), encoding="utf-8")
+    other = skills_root / "public" / "keep" / "SKILL.md"
+    other.parent.mkdir()
+    other.write_text(_skill_content("keep"), encoding="utf-8")
     (skills_root / "custom").mkdir()
     config_path = tmp_path / "extensions_config.json"
     config_path.write_text(
@@ -1363,6 +1357,9 @@ def test_public_skill_toggle_rebuilds_projection_before_response(monkeypatch, tm
     monkeypatch.setattr(skills_router, "_get_user_skill_storage", lambda _config: storage)
     projected = rebuild_skill_projections(storage)
     assert (projected.public / "public-skill" / "SKILL.md").is_file()
+    sibling = projected.public / "keep" / "SKILL.md"
+    before = sibling.stat()
+    caplog.set_level("INFO", logger=skills_router.__name__)
 
     try:
         with TestClient(_make_test_app(config)) as client:
@@ -1371,6 +1368,9 @@ def test_public_skill_toggle_rebuilds_projection_before_response(monkeypatch, tm
         assert response.status_code == 200, response.text
         assert response.json()["enabled"] is False
         assert not (projected.public / "public-skill").exists()
+        assert sibling.stat().st_ino == before.st_ino
+        assert "skill_toggle" in caplog.text
+        assert all(field in caplog.text for field in ("scan_ms=", "persist_ms=", "cache_ms=", "reload_ms=", "total_ms="))
         persisted = json.loads(config_path.read_text(encoding="utf-8"))
         assert persisted["skills"]["untouched-skill"] == {"enabled": False}
     finally:
@@ -1934,8 +1934,6 @@ async def test_update_skill_drains_state_write_and_cache_refresh_across_cancella
     async def _refresh(user_id: str):
         refresh_calls.append(("refresh", user_id))
 
-    from deerflow.skills.storage import user_scoped_skill_storage as uss_module
-
     class _FakeUserScopedStorage:
         def load_skills(self, *, enabled_only: bool = False):
             return _load_skills(enabled_only=enabled_only)
@@ -1943,8 +1941,7 @@ async def test_update_skill_drains_state_write_and_cache_refresh_across_cancella
         def set_skill_enabled_state(self, name: str, enabled: bool) -> None:
             _set_skill_enabled_state(name, enabled)
 
-    monkeypatch.setattr(uss_module, "UserScopedSkillStorage", _FakeUserScopedStorage)
-    monkeypatch.setattr("deerflow.skills.storage.user_scoped_skill_storage.UserScopedSkillStorage", _FakeUserScopedStorage)
+    monkeypatch.setattr(skills_router, "UserScopedSkillStorage", _FakeUserScopedStorage)
     monkeypatch.setattr(skills_router, "_get_user_skill_storage", lambda cfg: _FakeUserScopedStorage())
     monkeypatch.setattr(skills_router, "get_effective_user_id", lambda: "default")
     monkeypatch.setattr(skills_router, "refresh_user_skills_system_prompt_cache_async", _refresh)
@@ -2162,7 +2159,7 @@ def test_custom_skill_rollback_history_survives_concurrent_put(monkeypatch, tmp_
     original_content = _skill_content("demo-skill")
     current_content = _skill_content("demo-skill", "Current skill")
     concurrent_content = _skill_content("demo-skill", "Concurrent edit")
-    (custom_dir / "SKILL.md").write_text(current_content, encoding="utf-8")
+    (custom_dir / "SKILL.md").write_text(current_content, encoding="utf-8", newline="\n")
 
     config = SimpleNamespace(
         skills=SimpleNamespace(get_skills_path=lambda: skills_root, container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage"),
