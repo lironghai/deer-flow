@@ -6,6 +6,7 @@ as the schema source for DeerFlow SKILL.md metadata.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -25,6 +26,9 @@ ALLOWED_FRONTMATTER_PROPERTIES = {
     "version",
     "author",
 }
+# Keep the standalone skill-creator validator in sync with this startup setting.
+_extra_fields = os.getenv("DEER_FLOW_SKILL_FRONTMATTER_EXTRA_FIELDS", "label,category,tags")
+ALLOWED_FRONTMATTER_PROPERTIES.update(field.strip() for field in _extra_fields.split(",") if field.strip())
 
 # `\ufeff` is the UTF-8 byte-order mark that Windows Notepad and PowerShell's
 # `Set-Content -Encoding UTF8` prepend to a saved file. It is consumed by the match, so

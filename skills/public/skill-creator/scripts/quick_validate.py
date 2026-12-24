@@ -3,6 +3,7 @@
 Quick validation script for skills - minimal version
 """
 
+import os
 import sys
 import re
 import yaml
@@ -55,6 +56,8 @@ def validate_skill(skill_path):
         'required-secrets', 'secrets-autonomous', 'metadata', 'compatibility',
         'version', 'author',
     }
+    extra_fields = os.getenv("DEER_FLOW_SKILL_FRONTMATTER_EXTRA_FIELDS", "label,category,tags")
+    ALLOWED_PROPERTIES.update(field.strip() for field in extra_fields.split(",") if field.strip())
 
     # Check for unexpected properties (excluding nested keys under metadata)
     unexpected_keys = set(frontmatter.keys()) - ALLOWED_PROPERTIES

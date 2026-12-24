@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import runpy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -165,6 +166,34 @@ def _write_skill(tmp_path: Path, content: str) -> Path:
     skill_dir.mkdir()
     (skill_dir / "SKILL.md").write_text(content, encoding="utf-8", newline="")
     return skill_dir
+
+
+@pytest.mark.parametrize(
+    ("configured", "fields", "accepted"),
+    [
+        (None, "label: Demo\ncategory: tools\ntags: [one, two]", True),
+        (None, "unknown: value", False),
+        (" owner , , owner,team ", "owner: demo\nteam: data", True),
+        ("owner", "label: Demo", False),
+        ("", "tags: [one]", False),
+        ("", "license: MIT", True),
+    ],
+)
+def test_frontmatter_extra_fields_match_runtime(tmp_path: Path, monkeypatch, configured, fields: str, accepted: bool) -> None:
+    from deerflow.skills import frontmatter, validation
+
+    key = "DEER_FLOW_SKILL_FRONTMATTER_EXTRA_FIELDS"
+    if configured is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, configured)
+
+    # Load a fresh startup schema without reloading the shared module in other tests.
+    schema = runpy.run_path(frontmatter.__file__)["ALLOWED_FRONTMATTER_PROPERTIES"]
+    monkeypatch.setattr(validation, "ALLOWED_FRONTMATTER_PROPERTIES", schema)
+    content = f"---\nname: demo-skill\ndescription: Test fields\n{fields}\n---\n"
+    assert validation.validate_skill_frontmatter_text(content)[0] is accepted
+    assert _load_validator().validate_skill(_write_skill(tmp_path, content))[0] is accepted
 
 
 def test_validate_skill_accepts_bom_prefixed_frontmatter(tmp_path: Path) -> None:
