@@ -2162,6 +2162,13 @@ export interface Translations {
       tool_call_missing: string;
       connection_failed: string;
       customProvider: string;
+      apiProtocol: string;
+      autoProtocol: string;
+      chatProtocol: string;
+      responsesProtocol: string;
+      storeResponses: string;
+      reuseResponse: string;
+      responseHistoryHint: string;
       apiKey: string;
       advanced: string;
       providerDefault: string;

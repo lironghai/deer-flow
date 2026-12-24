@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any
 
 from langchain_core.language_models import LanguageModelInput
@@ -105,6 +105,12 @@ class GuardedChatOpenAI(OpenAIEmptyChoicesMixin, OpenAIStreamTruncationMixin, Ch
     """ChatOpenAI with typed handling for empty choices and truncated tool-call streams."""
 
     def _get_request_payload(self, input_: LanguageModelInput, *, stop: list[str] | None = None, **kwargs: Any) -> dict:
+        # LangChain serializes history before the OpenAI SDK merges extra_body.
+        # Lift legacy store flags early and keep an explicit top-level choice.
+        extra = kwargs.get("extra_body", self.extra_body)
+        if isinstance(extra, Mapping) and isinstance(extra.get("store"), bool) and self._use_responses_api({**self._default_params, **kwargs}):
+            kwargs.setdefault("store", self.store if self.store is not None else extra["store"])
+            kwargs["extra_body"] = {key: value for key, value in extra.items() if key != "store"}
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         if tools := payload.get("tools"):
             payload["tools"] = [_openai_tool_schema(tool) for tool in tools]

@@ -2374,6 +2374,14 @@ export const zhCN: Translations = {
       connection_failed:
         "连接测试失败，请检查接口地址、凭据、模型 ID 以及流式输出和工具调用支持。",
       customProvider: "自定义 OpenAI-compatible",
+      apiProtocol: "API 协议",
+      autoProtocol: "自动（沿用 SDK 默认行为）",
+      chatProtocol: "Chat Completions（/chat/completions）",
+      responsesProtocol: "Responses（/responses）",
+      storeResponses: "在模型服务端保存响应（store）",
+      reuseResponse: "复用上次响应 ID（use_previous_response_id）",
+      responseHistoryHint:
+        "复用 ID 需要先保存响应。若负载均衡节点不共享历史，请关闭两项，随请求发送会话上下文。",
       apiKey: "API Key",
       advanced: "高级设置",
       providerDefault: "厂商默认值",

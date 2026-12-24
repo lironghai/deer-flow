@@ -23,6 +23,20 @@ def store(tmp_path, monkeypatch):
     return ManagedModelStore()
 
 
+@pytest.mark.parametrize("options", [{"store": True}, {"use_responses_api": False, "use_previous_response_id": True}, {"use_responses_api": True, "store": False, "use_previous_response_id": True}, {"use_responses_api": "false"}])
+def test_invalid_protocol_options(options):
+    with pytest.raises(ValidationError):
+        profile(**options)
+
+
+def test_only_custom_connections_can_override_protocol():
+    with pytest.raises(ValidationError):
+        ManagedModel(provider="openai", model="gpt-6-sol", use_responses_api=False)
+    assert profile(use_responses_api=False).runtime_config().use_responses_api is False
+    runtime = profile(use_responses_api=True).runtime_config()
+    assert runtime.store is False and runtime.use_previous_response_id is False
+
+
 def test_persist_encrypt_preserve_secret_and_revision(store):
     with pytest.raises(FileNotFoundError):
         store.save(profile(), expected_revision="missing")

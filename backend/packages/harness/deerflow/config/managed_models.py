@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool, ValidationInfo, field_validator, model_validator
 
 from deerflow.config._boolean_guards import reject_boolean
 from deerflow.config.extensions_config import extensions_config_file_lock
@@ -34,7 +34,15 @@ _lock = threading.RLock()
 _cache: tuple | None = None
 
 
-class ManagedModel(BaseModel):
+class OpenAIProtocolOptions(BaseModel):
+    """Optional routing for custom connections. Unset preserves legacy SDK routing."""
+
+    use_responses_api: StrictBool | None = None
+    use_previous_response_id: StrictBool | None = None
+    store: StrictBool | None = None
+
+
+class ManagedModel(OpenAIProtocolOptions):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     name: str = Field(default="", pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,99})?$")
     provider: str = "openai-compatible"
@@ -100,14 +108,40 @@ class ManagedModel(BaseModel):
                 raise ValueError("Custom providers require a base URL")
         elif self.base_url is not None:
             raise ValueError("Preset endpoints cannot be overridden")
+        elif self.use_responses_api is not None:
+            raise ValueError("Preset protocols cannot be overridden")
+        if self.use_responses_api:
+            if self.use_previous_response_id is None:
+                self.use_previous_response_id = False
+            if self.store is None:
+                self.store = self.use_previous_response_id
+            if self.use_previous_response_id and not self.store:
+                raise ValueError("Reusing the previous response requires storage")
+        elif self.use_previous_response_id is not None or self.store is not None:
+            raise ValueError("Response history options require the Responses API")
         if self.reasoning and self.reasoning.effort and self.reasoning.effort.path not in {"reasoning_effort", "extra_body.reasoning_effort", "output_config.effort", "effort"}:
             raise ValueError("Managed reasoning effort must target a request effort parameter")
         return self
 
+    def same_connection(self, other: ManagedModel) -> bool:
+        """Use the same identity for discovery and the locked import check."""
+        return (
+            self.provider == other.provider
+            and self.base_url == other.base_url
+            and self.api_key == other.api_key
+            and self.use_responses_api == other.use_responses_api
+            and self.use_previous_response_id == other.use_previous_response_id
+            and self.store == other.store
+        )
+
     def runtime_config(self) -> ModelConfig:
         api_key = self.api_key.get_secret_value() if self.api_key else None
         if self.provider == "openai-compatible":
-            settings = {**resolve_managed_model_provider(self.base_url), "api_key": api_key or "not-required"}
+            settings = {**resolve_managed_model_provider(self.base_url, use_responses_api=self.use_responses_api), "api_key": api_key or "not-required"}
+            if self.use_responses_api:
+                settings["output_version"] = "responses/v1"
+                settings["use_previous_response_id"] = self.use_previous_response_id
+                settings["store"] = self.store
         else:
             if not api_key:
                 raise ValueError("This provider requires an API key")
@@ -132,8 +166,8 @@ class ManagedModel(BaseModel):
                         if not template:
                             settings.pop(field)
             reasoning = self.reasoning
-            if self.provider == "openai" and self.model in OPENAI_GPT6_MODELS and effort is not None:
-                # The preset owns Responses routing. Translate stored wire paths
+            if (self.use_responses_api or (self.provider == "openai" and self.model in OPENAI_GPT6_MODELS)) and effort is not None:
+                # Responses routing is explicit. Translate stored wire paths
                 # on a runtime copy; ChatOpenAI serializes this as reasoning.effort.
                 reasoning = reasoning.model_copy(update={"effort": effort.model_copy(update={"path": "reasoning_effort"})})
             settings["reasoning"] = reasoning
@@ -200,7 +234,7 @@ class ManagedModelStore:
                 raise FileExistsError("Connection changed; reload before importing")
             if deduplicate:
                 for item in records:
-                    if (item.provider, item.base_url, item.api_key, item.model) == (config.provider, config.base_url, config.api_key, config.model):
+                    if item.model == config.model and item.same_connection(config):
                         return item
             if not config.name:
                 if expected_revision is not None:

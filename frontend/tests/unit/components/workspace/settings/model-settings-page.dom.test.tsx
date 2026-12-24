@@ -185,6 +185,72 @@ test("connection test never saves and supports explicit key removal", async () =
   expect(saveManagedModel).not.toHaveBeenCalled();
 });
 
+test("custom Responses options reach the probe and save with explicit false values", async () => {
+  rs.mocked(testManagedModel).mockResolvedValueOnce({
+    ok: true,
+    message: "success",
+  });
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "Edit model" }));
+  const text = enUS.settings.models;
+  const protocol = screen.getByLabelText(text.apiProtocol);
+  expect(protocol).toHaveProperty("value", "auto");
+  fireEvent.change(protocol, { target: { value: "responses" } });
+  const storage = screen.getByLabelText(text.storeResponses);
+  const reuse = screen.getByLabelText(text.reuseResponse);
+  expect(storage).toHaveProperty("checked", false);
+  expect(reuse).toHaveProperty("disabled", true);
+  fireEvent.click(storage);
+  fireEvent.click(reuse);
+  fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+  await screen.findByText(text.success);
+  expect(rs.mocked(testManagedModel).mock.calls[0]![0].config).toMatchObject({
+    use_responses_api: true,
+    store: true,
+    use_previous_response_id: true,
+  });
+  fireEvent.click(storage);
+  expect(screen.queryByText(text.success)).toBeNull();
+  expect(reuse).toHaveProperty("checked", false);
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(saveManagedModel).toHaveBeenCalledTimes(1));
+  expect(rs.mocked(saveManagedModel).mock.calls[0]![0].config).toMatchObject({
+    use_responses_api: true,
+    store: false,
+    use_previous_response_id: false,
+  });
+});
+
+test("editing a Responses connection restores settings and clears them for Chat", async () => {
+  rs.mocked(loadManagedModels).mockResolvedValue({
+    models: [
+      {
+        ...existing,
+        use_responses_api: true,
+        store: true,
+        use_previous_response_id: true,
+      },
+    ],
+  });
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "Edit model" }));
+  const text = enUS.settings.models;
+  expect(screen.getByLabelText(text.reuseResponse)).toHaveProperty(
+    "checked",
+    true,
+  );
+  fireEvent.change(screen.getByLabelText(text.apiProtocol), {
+    target: { value: "chat" },
+  });
+  expect(screen.queryByLabelText(text.storeResponses)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(saveManagedModel).toHaveBeenCalledTimes(1));
+  const { config } = rs.mocked(saveManagedModel).mock.calls[0]![0];
+  expect(config.use_responses_api).toBe(false);
+  expect(config).not.toHaveProperty("store");
+  expect(config).not.toHaveProperty("use_previous_response_id");
+});
+
 test("new preset needs only provider, API key and arbitrary model ID", async () => {
   const client = mount();
   await waitFor(() =>
@@ -201,6 +267,7 @@ test("new preset needs only provider, API key and arbitrary model ID", async () 
   );
   expect(screen.queryByLabelText("Base URL")).toBeNull();
   expect(screen.queryByLabelText("Unique name")).toBeNull();
+  expect(screen.queryByLabelText(enUS.settings.models.apiProtocol)).toBeNull();
   fireEvent.change(screen.getByLabelText("API Key"), {
     target: { value: "test-key" },
   });
@@ -217,6 +284,46 @@ test("new preset needs only provider, API key and arbitrary model ID", async () 
     enabled: true,
   });
   expect(body.config).not.toHaveProperty("base_url");
+  await waitFor(() =>
+    expect(client.getQueryState(["models"])?.isInvalidated).toBe(true),
+  );
+});
+
+test("new custom connection exposes Responses options and submits them", async () => {
+  const client = mount();
+  await waitFor(() =>
+    expect(
+      screen
+        .getByRole("button", { name: "Add model" })
+        .hasAttribute("disabled"),
+    ).toBe(false),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Add model" }));
+  await selectProvider("Custom OpenAI-compatible");
+  const text = enUS.settings.models;
+  expect(screen.getByLabelText(text.apiProtocol)).toHaveProperty(
+    "value",
+    "auto",
+  );
+  fireEvent.change(screen.getByLabelText(text.apiProtocol), {
+    target: { value: "responses" },
+  });
+  fireEvent.change(screen.getByLabelText("Base URL"), {
+    target: { value: "https://custom.example/v1" },
+  });
+  fireEvent.change(screen.getByLabelText("Model ID"), {
+    target: { value: "gpt-6" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(saveManagedModel).toHaveBeenCalledTimes(1));
+  expect(rs.mocked(saveManagedModel).mock.calls[0]![0].config).toMatchObject({
+    provider: "openai-compatible",
+    base_url: "https://custom.example/v1",
+    model: "gpt-6",
+    use_responses_api: true,
+    store: false,
+    use_previous_response_id: false,
+  });
   await waitFor(() =>
     expect(client.getQueryState(["models"])?.isInvalidated).toBe(true),
   );

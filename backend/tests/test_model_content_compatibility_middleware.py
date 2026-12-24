@@ -937,6 +937,24 @@ def test_request_tools_and_settings_select_the_api_for_tool_images(tools, model_
         assert prepared is request
 
 
+@pytest.mark.parametrize("route", [None, False, True])
+def test_gpt6_tool_images_follow_sdk_routing_with_langchain_tools(route):
+    from langchain_core.tools import tool
+    from langchain_openai import ChatOpenAI
+
+    @tool
+    def some_tool() -> str:
+        """Capture the page."""
+        return "ok"
+
+    model = ChatOpenAI(model="gpt-6.1-sol", api_key="test", use_responses_api=route)
+    result = _tool_message([{"type": "input_image", "file_id": "file-test"}])
+    call = AIMessage(content="", tool_calls=[{"name": "some_tool", "args": {}, "id": result.tool_call_id}])
+    request = _model_request([HumanMessage("Capture"), call, result], model=model).override(tools=[some_tool])
+    prepared = _run_sync(ModelContentCompatibilityMiddleware(supports_vision=True), request)
+    assert (prepared is request) == (route is not False)
+
+
 def test_sdk_middleware_that_adds_a_built_in_tool_keeps_a_file_id_image():
     """A built-in tool added outside the compatibility middleware sends the call to the Responses API."""
     import json

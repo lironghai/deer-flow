@@ -70,9 +70,9 @@ def _is_official_deepseek_endpoint(base_url: str) -> bool:
     return endpoint.port in (None, 443) and endpoint.path.rstrip("/") in ("", "/v1")
 
 
-def resolve_managed_model_provider(base_url: str) -> dict[str, Any]:
-    """Legacy endpoint contract, kept intact for old encrypted custom profiles."""
-    if _is_official_deepseek_endpoint(base_url):
+def resolve_managed_model_provider(base_url: str, *, use_responses_api: bool | None = None) -> dict[str, Any]:
+    """Keep the legacy DeepSeek adapter unless Responses was explicitly requested."""
+    if not use_responses_api and _is_official_deepseek_endpoint(base_url):
         return {
             "use": _DEEPSEEK,
             "api_base": base_url,
@@ -81,7 +81,10 @@ def resolve_managed_model_provider(base_url: str) -> dict[str, Any]:
             "when_thinking_enabled": {"extra_body": {"thinking": {"type": "enabled"}}},
             "when_thinking_disabled": {"extra_body": {"thinking": {"type": "disabled"}}},
         }
-    return {"use": _OPENAI, "base_url": base_url}
+    settings: dict[str, Any] = {"use": _OPENAI, "base_url": base_url}
+    if use_responses_api is not None:
+        settings["use_responses_api"] = use_responses_api
+    return settings
 
 
 def _capabilities(provider: str, model: str) -> dict[str, Any]:

@@ -2,7 +2,24 @@ import { throwGatewayApiError } from "@/core/api/errors";
 import { fetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
 
-export type ModelDraft = {
+type ProtocolOptions = {
+  use_responses_api?: boolean | null;
+  use_previous_response_id?: boolean | null;
+  store?: boolean | null;
+};
+
+/** Only forward explicit selections. Old connections keep SDK routing. */
+export function protocolOptions(value: ProtocolOptions): ProtocolOptions {
+  if (value.use_responses_api == null) return {};
+  if (!value.use_responses_api) return { use_responses_api: false };
+  return {
+    use_responses_api: true,
+    use_previous_response_id: value.use_previous_response_id ?? false,
+    store: value.store ?? value.use_previous_response_id ?? false,
+  };
+}
+
+export type ModelDraft = ProtocolOptions & {
   name: string;
   display_name: string;
   provider: string;
@@ -105,7 +122,7 @@ export function modelDraft(model?: ManagedModel): ModelDraft {
     provider: model?.provider ?? "openai",
     model: model?.model ?? "",
     ...(model?.provider === "openai-compatible"
-      ? { base_url: model.base_url ?? "" }
+      ? { base_url: model.base_url ?? "", ...protocolOptions(model) }
       : {}),
     enabled: model?.enabled ?? true,
     supports_vision: model?.supports_vision ?? null,
@@ -115,7 +132,7 @@ export function modelDraft(model?: ManagedModel): ModelDraft {
   };
 }
 
-export type ModelConnection = {
+export type ModelConnection = ProtocolOptions & {
   provider: string;
   base_url?: string;
   api_key?: string;

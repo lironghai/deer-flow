@@ -389,6 +389,9 @@ models:
   #   # history rewrite (e.g. blocked-write payload elision) is only honored when
   #   # the history is replayed.
   #   use_previous_response_id: false
+  #   # Keep both flags false for a gateway without shared response storage.
+  #   # Set store to true before enabling previous_response_id chaining.
+  #   store: false
   #   context_window: 400000
   #   supports_vision: true
 

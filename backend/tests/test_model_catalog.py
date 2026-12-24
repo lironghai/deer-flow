@@ -27,6 +27,26 @@ def connection(**kw):
 
 
 @pytest.mark.asyncio
+async def test_custom_import_distinguishes_protocol_and_preserves_false(setup, monkeypatch):
+    endpoint = "https://gateway.example/v1"
+    setup.save(ManagedModel(base_url=endpoint, model="same", use_responses_api=False), expected_revision=None)
+    options = dict(use_responses_api=True, use_previous_response_id=False, store=False)
+    draft = router.ModelConnection(provider="openai-compatible", base_url=endpoint, **options)
+    body = router.ImportModelRequest(connection=draft, model="same")
+
+    async def probe(request, body):
+        assert options.items() <= body.config.public().items()
+        return {"ok": True}
+
+    monkeypatch.setattr(router, "test_model", probe)
+    result = await router.import_model(ADMIN, body)
+    assert result["status"] == "saved"
+    assert options.items() <= result["model"].items()
+    assert (await router.import_model(ADMIN, body))["status"] == "existing"
+    assert len(setup.list()) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("provider,endpoint", [("openai", "https://api.openai.com/v1/models"), ("stepfun", "https://api.stepfun.com/v1/models")])
 async def test_discovery_uses_saved_key_and_never_writes(setup, monkeypatch, provider, endpoint):
     saved = setup.save(ManagedModel(provider=provider, model="existing", api_key="catalog-secret"), expected_revision=None)

@@ -9,6 +9,7 @@ import {
 
 import { ModelCatalogDialog } from "@/components/workspace/settings/model-catalog-dialog";
 import { enUS } from "@/core/i18n/locales/en-US";
+import type * as Management from "@/core/models/management";
 import {
   discoverModels,
   importCatalogModel,
@@ -17,6 +18,7 @@ import {
 
 rs.mock("@/core/i18n/hooks", () => ({ useI18n: () => ({ t: enUS }) }));
 rs.mock("@/core/models/management", () => ({
+  ...rs.requireActual<typeof Management>("@/core/models/management"),
   discoverModels: rs.fn(),
   importCatalogModel: rs.fn(),
 }));
@@ -184,7 +186,13 @@ it("fills a custom connection in display order without losing the key", async ()
 });
 
 it("reuses a saved connection only until its destination changes", async () => {
+  const options = {
+    use_responses_api: true,
+    store: false,
+    use_previous_response_id: false,
+  };
   const model: ManagedModel = {
+    ...options,
     name: "saved-custom",
     display_name: "Saved custom",
     model: "old",
@@ -221,6 +229,7 @@ it("reuses a saved connection only until its destination changes", async () => {
   await screen.findByText("good");
   expect(discover.mock.calls[0]![0]).toEqual({
     provider: model.provider,
+    ...options,
     base_url: model.base_url,
     saved_model_name: model.name,
     expected_revision: model.revision,
@@ -242,6 +251,7 @@ it("reuses a saved connection only until its destination changes", async () => {
   await waitFor(() => expect(discover).toHaveBeenCalledTimes(2));
   expect(discover.mock.calls[1]![0]).toEqual({
     provider: model.provider,
+    ...options,
     base_url: "https://new.example/v1",
     api_key: "new-destination-key",
   });

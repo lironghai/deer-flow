@@ -6,6 +6,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
+from openai.types.chat import ChatCompletion, ChatCompletionMessage
+from openai.types.chat.chat_completion import Choice
 
 
 def _make_model(**kwargs):
@@ -273,32 +275,15 @@ def test_create_chat_result_reads_reasoning_from_sdk_object():
     """When the response is a Pydantic model, reasoning is an attribute."""
     model = _make_model()
 
-    class FakeMessage:
-        reasoning = "Reasoning stored on the SDK message object."
-        reasoning_content = None
-        model_extra = None
+    class ProviderMessage(ChatCompletionMessage):
+        @property
+        def reasoning(self) -> str:
+            return "Reasoning stored on the SDK message object."
 
-    class FakeChoice:
-        message = FakeMessage()
-
-    class FakeResponse:
-        choices = [FakeChoice()]
-
-        def model_dump(self, **kwargs):
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": "Answer.",
-                        },
-                        "finish_reason": "stop",
-                    }
-                ],
-                "model": "step-3.7-flash",
-            }
-
-    result = model._create_chat_result(FakeResponse())
+    message = ProviderMessage(role="assistant", content="Answer.")
+    response = ChatCompletion(id="test", created=1, model=model.model_name, object="chat.completion", choices=[Choice(index=0, finish_reason="stop", message=message)])
+    assert "reasoning" not in response.model_dump()["choices"][0]["message"]
+    result = model._create_chat_result(response)
     assert result.generations[0].message.additional_kwargs["reasoning_content"] == "Reasoning stored on the SDK message object."
 
 

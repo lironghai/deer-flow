@@ -443,7 +443,26 @@ are:
 | `minimax-token-plan` | MiniMax Token Plan, international, separate key/plan | `https://api.minimax.io/v1` | Chat Completions / Bearer |
 | `minimax-cn-token-plan` | MiniMax Token Plan, China, separate key/plan | `https://api.minimax.cn/v1` | Chat Completions / Bearer |
 | `stepfun` | StepFun, ordinary API | `https://api.stepfun.com/v1` | Chat Completions / Bearer |
-| `openai-compatible` | Custom OpenAI-compatible, including unauthenticated local endpoints | Administrator-supplied HTTP(S) base URL | Chat Completions / optional key |
+| `openai-compatible` | Custom OpenAI-compatible, including unauthenticated local endpoints | Administrator-supplied HTTP(S) base URL | Automatic, Chat Completions or Responses / optional key |
+
+For a custom connection, **API protocol** applies to the connection test,
+catalog imports and normal chat. Automatic follows SDK routing. With
+`langchain-openai` 1.8.11, GPT-6 requests with tools use Responses automatically.
+Select Chat Completions explicitly for gateways that only serve that endpoint.
+Chat Completions sets `use_responses_api: false`. Responses sets
+`use_responses_api: true` and requires a gateway that accepts `/responses`.
+Use a base URL ending in the API root (for example `https://gateway.example/v1`).
+
+Selecting Responses in the editor defaults `store` and `use_previous_response_id`
+to false. This sends the available history with each request. The SDK omits
+assistant message IDs and skips reasoning items without encrypted content.
+Encrypted reasoning and tool call IDs can still travel with the history.
+Enable storage to save responses on the provider. Enable ID reuse only if all serving nodes can resolve
+earlier responses. The connection test checks one streamed tool call. Verify
+cross-node history separately by continuing a conversation after a tool result.
+For YAML models, set both flags explicitly at the same level as `use_responses_api`.
+DeerFlow promotes a legacy boolean `extra_body.store` before the SDK serializes
+Responses history. A top-level `store` takes precedence.
 
 Keys for different regions and Coding Plans are not interchangeable. These
 presets do not route China keys to international endpoints or infer a Coding
@@ -467,8 +486,9 @@ saved connection without exposing its key, search IDs, select visible results,
 and test/add the selection. Each selected new model must pass the existing
 streaming tool-call probe before it is enabled. Tests can incur provider charges.
 Failures are displayed individually; stop/retry preserves successful imports and
-deduplicates by provider, endpoint, credential and model ID. Existing disabled
-profiles remain disabled. Renaming and enabling/disabling stay in the model editor.
+deduplicates by provider, endpoint, credential, protocol, response history
+settings and model ID. Existing disabled profiles remain disabled. Renaming
+and enabling/disabling stay in the model editor.
 
 Discovery uses the provider's model-list endpoint (including Anthropic pagination)
 and reports unsupported endpoints for manual entry. It follows no redirects and
@@ -488,9 +508,10 @@ follow-ups. Astra and GPT-6.1 Sol require thinking, default to `medium`, and
 accept `low`, `medium`, `high`, `xhigh` and `max`. The other three also accept
 `none`: disabling thinking uses `none`, while enabling it without an explicit
 effort uses `medium`. Generic `minimal` maps to `low`. Image input is enabled.
-Explicit capability overrides remain supported; routing stays provider-owned.
-Unknown IDs, older OpenAI presets and custom endpoints keep their existing
-behavior. See OpenAI's [GPT-6 protocol and parameter guide](https://developers.openai.com/api/docs/guides/latest-model).
+Explicit capability overrides remain supported. Routing stays provider-owned
+for presets. Custom endpoints with automatic routing follow the installed
+LangChain version. See OpenAI's
+[GPT-6 protocol and parameter guide](https://developers.openai.com/api/docs/guides/latest-model).
 
 The `moonshot-cn` preset recognizes the exact IDs `kimi-k3.1-pro` and
 `kimi-k3.1-pro-highspeed`. Both require thinking, preserve reasoning history,
@@ -571,7 +592,8 @@ source metadata and preset endpoints.
 
 Old `provider: openai-compatible` records retain their names, revisions, encrypted
 keys and endpoint semantics. Official HTTPS DeepSeek endpoints (root or `/v1`,
-default port) continue to use the legacy DeepSeek adapter. A proxy with a
+default port) continue to use the legacy DeepSeek adapter unless the administrator
+explicitly switches to Responses. A proxy with a
 DeepSeek-like model ID remains a generic custom OpenAI-compatible endpoint.
 Reads and startup do not rewrite or migrate the encrypted catalog.
 

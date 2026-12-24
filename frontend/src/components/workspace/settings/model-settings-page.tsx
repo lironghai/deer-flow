@@ -29,6 +29,7 @@ import {
   loadManagedModels,
   loadManagedModelProviders,
   modelDraft,
+  protocolOptions,
   saveManagedModel,
   testManagedModel,
   type ManagedModel,
@@ -277,6 +278,9 @@ function ModelEditor({
     const rest = { ...draft };
     delete rest.base_url;
     delete rest.api_key;
+    delete rest.use_responses_api;
+    delete rest.use_previous_response_id;
+    delete rest.store;
     if (next.provider !== draft.provider) {
       delete rest.reasoning;
       rest.supports_vision = null;
@@ -286,6 +290,7 @@ function ModelEditor({
     setDraft({
       ...rest,
       provider: next.provider,
+      ...protocolOptions(next),
       ...(next.base_url !== undefined ? { base_url: next.base_url } : {}),
       ...(next.api_key !== undefined ? { api_key: next.api_key } : {}),
     });
@@ -348,6 +353,7 @@ function ModelEditor({
               <ModelConnectionFields
                 value={{
                   provider: draft.provider,
+                  ...protocolOptions(draft),
                   base_url: draft.base_url ?? undefined,
                   api_key: draft.api_key,
                 }}

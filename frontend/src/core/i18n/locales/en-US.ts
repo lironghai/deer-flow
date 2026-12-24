@@ -2528,6 +2528,14 @@ export const enUS: Translations = {
       connection_failed:
         "Connection test failed. Check the endpoint, credentials, model ID and streaming/tool support.",
       customProvider: "Custom OpenAI-compatible",
+      apiProtocol: "API protocol",
+      autoProtocol: "Automatic (SDK default)",
+      chatProtocol: "Chat Completions (/chat/completions)",
+      responsesProtocol: "Responses (/responses)",
+      storeResponses: "Save responses on the model server (store)",
+      reuseResponse: "Reuse the last response ID (use_previous_response_id)",
+      responseHistoryHint:
+        "Reusing an ID requires storage. If servers do not share history, leave both off to send context with each request.",
       apiKey: "API Key",
       advanced: "Advanced settings",
       providerDefault: "Provider default",

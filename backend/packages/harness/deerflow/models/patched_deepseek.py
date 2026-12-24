@@ -184,12 +184,8 @@ class PatchedChatDeepSeek(GuardedChatDeepSeek):
     ) -> ChatResult:
         """Preserve Moonshot's ``cache_write_tokens`` in the usage metadata.
 
-        The locked ``langchain-openai==1.2.1`` conversion reads
-        ``prompt_tokens_details.cached_tokens`` (mapped to ``cache_read``) but
-        not ``cache_write_tokens``, so providers such as Kimi K3.1 lose their
-        cache-creation count before it reaches the usage journal (#7426).
-        Restore it as ``input_token_details["cache_creation"]`` from the raw
-        SDK response.
+        LangChain now maps this field too. Keep the raw SDK count under
+        ``input_token_details["cache_creation"]`` for the usage journal (#7426).
         """
         result = super()._create_chat_result(response, generation_info)
 
@@ -215,10 +211,7 @@ class PatchedChatDeepSeek(GuardedChatDeepSeek):
     ) -> ChatGenerationChunk | None:
         """Streaming mirror of ``_create_chat_result``'s cache_write restore.
 
-        Streamed runs (the web UI's ``messages-tuple`` mode) build usage
-        metadata in ``_convert_chunk_to_generation_chunk`` ->
-        ``_create_usage_metadata``, which ignores ``cache_write_tokens``
-        (#7426). Restore it the same way for the final usage chunk.
+        Streamed runs report usage in the final chunk (#7426).
         """
         generation_chunk = super()._convert_chunk_to_generation_chunk(
             chunk,

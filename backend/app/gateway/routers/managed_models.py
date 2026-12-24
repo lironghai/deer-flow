@@ -14,7 +14,7 @@ from app.gateway.deps import require_admin_user
 from app.gateway.persistent_writes import run_drained_write
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.managed_model_providers import PROVIDERS
-from deerflow.config.managed_models import ManagedModel, ManagedModelInputError, ManagedModelStore, retained_api_key
+from deerflow.config.managed_models import ManagedModel, ManagedModelInputError, ManagedModelStore, OpenAIProtocolOptions, retained_api_key
 from deerflow.models.factory import create_chat_model
 from deerflow.models.reasoning import resolve_reasoning_contract
 
@@ -182,7 +182,7 @@ async def test_model(request: Request, body: SaveModelRequest):
         return {"ok": False, "message": "authentication_failed" if getattr(exc, "status_code", None) in (401, 403) else "connection_failed"}
 
 
-class ModelConnection(BaseModel):
+class ModelConnection(OpenAIProtocolOptions):
     """A transient connection draft; credentials never enter a browser query cache."""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -192,9 +192,12 @@ class ModelConnection(BaseModel):
     saved_model_name: str | None = Field(default=None, max_length=100)
     expected_revision: str | None = Field(default=None, max_length=100)
 
+    def profile(self, model: str) -> ManagedModel:
+        return ManagedModel(model=model, **self.model_dump(exclude={"saved_model_name", "expected_revision"}))
+
     @model_validator(mode="after")
     def valid_connection(self):
-        ManagedModel(provider=self.provider, base_url=self.base_url, api_key=self.api_key, model="catalog-check")
+        self.profile("catalog-check")
         if bool(self.saved_model_name) != bool(self.expected_revision):
             raise ValueError("Saved connection requires its revision")
         return self
@@ -219,19 +222,15 @@ def _connection_profile(body: ModelConnection, model: str = "catalog-check") -> 
         previous = next((item for item in ManagedModelStore().list() if item.name == body.saved_model_name), None)
         if previous is None or previous.revision != body.expected_revision:
             raise HTTPException(409, "Connection changed; reload before continuing")
-    profile = ManagedModel(provider=body.provider, base_url=body.base_url, api_key=body.api_key, model=model)
+    profile = body.profile(model)
     profile = profile.model_copy(update={"api_key": retained_api_key(profile, previous)})
     if profile.provider != "openai-compatible" and not (profile.api_key and profile.api_key.get_secret_value()):
         raise HTTPException(422, {"code": "missing_api_key", "message": "Enter the connection API key"})
     return profile
 
 
-def _same_connection(left: ManagedModel, right: ManagedModel) -> bool:
-    return (left.provider, left.base_url, left.api_key) == (right.provider, right.base_url, right.api_key)
-
-
 def _existing_import(profile: ManagedModel) -> ManagedModel | None:
-    return next((item for item in ManagedModelStore().list() if item.model == profile.model and _same_connection(item, profile)), None)
+    return next((item for item in ManagedModelStore().list() if item.model == profile.model and item.same_connection(profile)), None)
 
 
 @router.post("/discover")
@@ -243,7 +242,7 @@ async def discover_models(request: Request, body: ModelConnection):
         profile = await asyncio.to_thread(_connection_profile, body)
         ids, truncated = await fetch_model_catalog(profile)
         records = await asyncio.to_thread(lambda: ManagedModelStore().list())
-        configured = {item.model for item in records if _same_connection(item, profile)}
+        configured = {item.model for item in records if item.same_connection(profile)}
         return {"models": [{"id": mid, "configured": mid in configured} for mid in ids], "truncated": truncated}
     except DiscoveryError as exc:
         raise HTTPException(502, {"code": exc.code, "message": "Could not retrieve the model catalog"}) from None

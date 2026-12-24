@@ -253,14 +253,15 @@ def _sends_text_only_tool_results(request: ModelRequest) -> bool:
     call: the model's own settings, the request's model settings and its
     provider tools. So a built-in tool such as ``{"type": "web_search"}`` or a
     Responses-only setting such as ``reasoning`` selects the Responses API, as
-    it does for the call. Function tools never select it, so only dict tools
-    are converted. A middleware inside this one runs after the rewrite, so a
+    it does for the call. GPT-6 also selects Responses for ordinary function
+    tools. Only their presence matters for routing, so avoid building schemas
+    for LangChain tool objects. A middleware inside this one runs after the rewrite, so a
     tool or setting that it adds is not part of the check.
     """
     model = request.model
     if not isinstance(model, BaseChatOpenAI):
         return False
-    provider_tools = [convert_to_openai_tool(tool) for tool in request.tools if isinstance(tool, dict)]
+    provider_tools = [convert_to_openai_tool(tool) if isinstance(tool, dict) else {"type": "function"} for tool in request.tools]
     return not model._use_responses_api({**model._default_params, **request.model_settings, "tools": provider_tools})
 
 

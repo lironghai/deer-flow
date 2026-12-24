@@ -2,9 +2,10 @@
 
 import { Input } from "@/components/ui/input";
 import { useI18n } from "@/core/i18n/hooks";
-import type {
-  ManagedModelProvider,
-  ModelConnection,
+import {
+  protocolOptions,
+  type ManagedModelProvider,
+  type ModelConnection,
 } from "@/core/models/management";
 
 /** Shared connection fields; destination changes never carry credentials forward. */
@@ -64,6 +65,7 @@ export function ModelConnectionFields({
             onChange={(event) =>
               onChange({
                 provider: value.provider,
+                ...protocolOptions(value),
                 base_url: event.target.value,
               })
             }
@@ -106,6 +108,69 @@ export function ModelConnectionFields({
           />
           {text.clearKey}
         </label>
+      )}
+      {provider?.custom_endpoint && (
+        <label className="grid min-w-0 gap-1 text-sm sm:col-span-2">
+          {text.apiProtocol}
+          <select
+            className="bg-background h-9 w-full min-w-0 rounded border px-2"
+            value={
+              value.use_responses_api == null
+                ? "auto"
+                : value.use_responses_api
+                  ? "responses"
+                  : "chat"
+            }
+            onChange={(event) => {
+              const protocol = event.target.value;
+              const next = { ...value };
+              delete next.use_responses_api;
+              delete next.store;
+              delete next.use_previous_response_id;
+              if (protocol !== "auto") {
+                next.use_responses_api = protocol === "responses";
+              }
+              onChange({ ...next, ...protocolOptions(next) });
+            }}
+          >
+            <option value="auto">{text.autoProtocol}</option>
+            <option value="chat">{text.chatProtocol}</option>
+            <option value="responses">{text.responsesProtocol}</option>
+          </select>
+        </label>
+      )}
+      {provider?.custom_endpoint && value.use_responses_api && (
+        <div className="grid gap-2 rounded-md border p-3 text-sm sm:col-span-2">
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={!!value.store}
+              onChange={(event) =>
+                onChange({
+                  ...value,
+                  store: event.target.checked,
+                  use_previous_response_id: false,
+                })
+              }
+            />
+            {text.storeResponses}
+          </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={!!value.use_previous_response_id}
+              disabled={!value.store}
+              onChange={(event) =>
+                onChange({
+                  ...value,
+                  use_previous_response_id: event.target.checked,
+                })
+              }
+            />
+            {text.reuseResponse}
+          </label>
+          <p className="text-muted-foreground">{text.responseHistoryHint}</p>
+        </div>
       )}
     </div>
   );

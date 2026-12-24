@@ -2610,9 +2610,7 @@ def test_legacy_profiles_are_untouched_by_the_contract_machinery(monkeypatch):
 def test_gpt6_model_routes_through_responses_api_by_default(monkeypatch):
     """A gpt-6 model configured with ``langchain_openai:ChatOpenAI`` must receive
     ``use_responses_api=true`` + ``output_version=responses/v1`` by default, so
-    tool use goes through ``/v1/responses`` instead of the chat-completions
-    endpoint that OpenAI rejects for the gpt-6 family (locked
-    langchain-openai==1.2.1 has no gpt-6 routing branch).
+    both tool use and tool-free follow-ups go through ``/v1/responses``.
     """
     from langchain_openai import ChatOpenAI
 

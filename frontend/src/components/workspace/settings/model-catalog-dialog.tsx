@@ -16,6 +16,7 @@ import { useI18n } from "@/core/i18n/hooks";
 import {
   discoverModels,
   importCatalogModel,
+  protocolOptions,
   type CatalogModel,
   type ManagedModel,
   type ManagedModelProvider,
@@ -199,7 +200,7 @@ export function ModelCatalogDialog({
         <details
           open={connectionOpen}
           onToggle={(event) => setConnectionOpen(event.currentTarget.open)}
-          className="min-w-0 shrink-0"
+          className="min-h-0 min-w-0 overflow-y-auto"
         >
           <summary className="cursor-pointer text-sm font-medium">
             {text.connectionSettings} ·{" "}
@@ -222,6 +223,7 @@ export function ModelCatalogDialog({
                       model
                         ? {
                             provider: model.provider,
+                            ...protocolOptions(model),
                             ...(model.base_url
                               ? { base_url: model.base_url }
                               : {}),

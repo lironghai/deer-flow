@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from app.gateway.routers import managed_models as router
 from deerflow.config.app_config import AppConfig
@@ -35,7 +35,7 @@ def wire(monkeypatch, tmp_path):
             else {"type": "function_call", "id": "fc-test", "call_id": "call-test", "name": "connection_check", "arguments": "{}", "status": "completed"}
         )
         response = {
-            "id": "resp-test",
+            "id": "resp_test",
             "object": "response",
             "created_at": 1,
             "model": body["model"],
@@ -69,6 +69,63 @@ async def collect(model, messages):
     async for chunk in model.astream(messages):
         result = chunk if result is None else result + chunk
     return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{"store": False}, {"extra_body": {"store": False}}, {"store": False, "extra_body": {"store": True}}])
+async def test_stateless_yaml_replay_uses_store_before_serializing_history(wire, options):
+    extra = {"custom_option": "keep", **options.get("extra_body", {})}
+    settings = {"name": "gateway", "use": "langchain_openai:ChatOpenAI", "model": "gpt-6.1-sol", "api_key": "test", "base_url": "https://gateway.example/v1", "use_responses_api": True, **options, "extra_body": extra}
+    config = AppConfig.model_validate({"models": [settings], "sandbox": {"use": "test"}})
+    model = create_chat_model("gateway", app_config=config, attach_tracing=False)
+    history = AIMessage(
+        content=[
+            {"type": "reasoning", "id": "rs_unstored", "summary": []},
+            {"type": "text", "text": "Previous answer", "id": "msg_old"},
+            {"type": "reasoning", "id": "rs_kept", "summary": [], "encrypted_content": "test-only"},
+        ],
+        response_metadata={"id": "resp_old"},
+    )
+    await collect(model.bind_tools([TOOL]), [HumanMessage("First"), history, HumanMessage("Continue")])
+    payload = wire[0][1]
+    assert payload["store"] is False and "previous_response_id" not in payload
+    assert payload["custom_option"] == "keep"
+    assert [item["type"] for item in payload["input"]] == ["message", "message", "reasoning", "message"]
+    assert "id" not in payload["input"][1]
+    assert payload["input"][1]["content"][0]["text"] == "Previous answer"
+    assert payload["input"][2]["encrypted_content"] == "test-only"
+    assert model.extra_body == extra
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store,chain", [(False, False), (True, False), (True, True)])
+async def test_custom_responses_probe_and_saved_tool_replay(wire, store, chain):
+    options = dict(use_responses_api=True, store=store, use_previous_response_id=chain)
+    profile = dict(provider="openai-compatible", base_url="https://gateway.example/v1", model="gpt-6-sol", **options)
+    body = router.SaveModelRequest.model_validate({"config": profile})
+    assert (await router.test_model(ADMIN, body))["ok"]
+    saved = ManagedModelStore().save(body.config, expected_revision=None)
+    assert options.items() <= ManagedModelStore().list()[0].public().items()
+    config = merge_managed_models(AppConfig.model_validate({"sandbox": {"use": "test"}}))
+    model = create_chat_model(saved.name, app_config=config, attach_tracing=False)
+    messages = [HumanMessage(content="Call connection_check.")]
+    reply = await collect(model.bind_tools([TOOL]), messages)
+    await collect(model, [*messages, reply, ToolMessage(content="ok", tool_call_id=reply.tool_calls[0]["id"])])
+    assert len(wire) == 3
+    for request, payload in wire:
+        assert str(request.url) == "https://gateway.example/v1/responses"
+        assert payload["store"] is store
+        assert "use_previous_response_id" not in payload
+    assert wire[0][1]["tools"][0]["name"] == "connection_check"
+    followup = wire[-1][1]
+    assert followup["input"][-1]["call_id"] == "call-test"
+    if chain:
+        assert followup["previous_response_id"] == "resp_test"
+        assert len(followup["input"]) == 1
+    else:
+        assert "previous_response_id" not in followup
+        assert followup["input"][0]["role"] == "user"
+        assert any(item.get("type") == "function_call" and item["call_id"] == "call-test" for item in followup["input"])
 
 
 @pytest.mark.asyncio

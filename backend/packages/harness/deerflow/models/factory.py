@@ -452,26 +452,12 @@ def _apply_stream_chunk_timeout_default(model_class: type, model_settings_from_c
 
 # gpt-6 family must use the OpenAI Responses API when tools are attached.
 #
-# The locked ``langchain-openai==1.2.1`` still routes tool use through
-# ``/v1/chat/completions`` for every model that is not in its hard-coded
-# ``_RESPONSES_API_ONLY_PREFIXES`` tuple (gpt-5-pro style names only). OpenAI
-# rejects function tools for the gpt-6 family on that endpoint ("Function tools
-# with reasoning_effort are not supported for gpt-6.<x> in /v1/chat/completions"),
-# so a gpt-6 model configured with ``langchain_openai:ChatOpenAI`` plus any tool
-# fails every tool call with a 400. Newer langchain-openai (1.7.1+) added a
-# ``gpt-6 + tools`` → Responses API branch; backport that behaviour here so the
-# pinned dependency does not silently break the whole gpt-6 family.
+# LangChain now selects Responses when GPT-6 tools are bound. Keep the
+# official route stable across tool calls and tool-free follow-ups (#6841).
 #
-# The model factory creates the client before any tool is bound, so a
-# "gpt-6 + tools" check is not expressible at this point — the injection is
-# necessarily broader than upstream's bind-time routing. Two gates keep that
-# blast radius small:
-#
-# * **Custom endpoints are never touched.** ``_normalize_openai_base_url`` ran
-#   just above, so an OpenAI-compatible gateway/proxy configured via
-#   ``base_url``/``openai_api_base`` already lands in ``model_settings_from_config``;
-#   those deployments (LiteLLM, vLLM, one-api, …) often lack ``/responses`` and
-#   must not be silently re-pointed. ``AzureChatOpenAI`` is skipped too: it
+# * **Custom endpoints keep SDK routing.** ``_normalize_openai_base_url``
+#   has already resolved ``base_url`` and ``openai_api_base``. Chat-only
+#   gateways should set use_responses_api=false. We skip ``AzureChatOpenAI`` too. It
 #   subclasses ``BaseChatOpenAI``, and Azure's Responses API additionally
 #   requires ``api-version >= 2025-04-01-preview``. A gateway wired purely via
 #   the ``OPENAI_BASE_URL``/``OPENAI_API_BASE`` environment variables (the openai
@@ -538,7 +524,7 @@ def _apply_openai_responses_api_default(model_class: type, model_settings_from_c
     model_settings_from_config["use_responses_api"] = True
     model_settings_from_config["output_version"] = "responses/v1"
     logger.info(
-        "gpt-6 model '%s': routing through the OpenAI Responses API (use_responses_api=true, output_version=responses/v1) because the pinned langchain-openai cannot call gpt-6 tools on /v1/chat/completions",
+        "gpt-6 model '%s': using the OpenAI Responses API for tool calls and follow-ups (use_responses_api=true, output_version=responses/v1)",
         model_name,
     )
 

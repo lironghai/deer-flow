@@ -489,9 +489,7 @@ def _chat_completion_response():
 
 
 def test_cache_write_tokens_survive_the_conversion():
-    """Moonshot reports ``prompt_tokens_details.cache_write_tokens``; the locked
-    langchain-openai 1.2.1 conversion drops it, so the patch layer must restore
-    it as ``input_token_details["cache_creation"]`` (#7426)."""
+    """Expose Moonshot's cache_write_tokens as input_token_details["cache_creation"] (#7426)."""
     model = _make_model()
     result = model._create_chat_result(_chat_completion_response())
 
